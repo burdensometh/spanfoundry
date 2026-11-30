@@ -223,3 +223,76 @@ func TestConcurrentBatchesPublishDistinctGenerations(t *testing.T) {
 		t.Fatalf("status %+v %v", s, err)
 	}
 }
+
+func TestSubtreeDecisionWaitsForParentAndOnlyReratesNewRevision(t *testing.T) {
+	archive, err := store.Open(t.TempDir(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	_, err = archive.Activate(sample.Policy{
+		Version: 1, EffectiveAt: 0, DefaultRate: 0,
+		Rules: []sample.Rule{{
+			Name: "checkout-subtree", Service: "checkout", Subtree: true, OnlyComplete: true, Keep: true,
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway := span("gateway", 7, 10, nil)
+	checkout := span("checkout", 7, 11, &gateway.ID)
+	inventory := span("inventory", 7, 12, &checkout.ID)
+	inventory.Status = assemble.Error
+	// One source delivers all three spans, as a single agent collection would.
+	for _, member := range []*assemble.Span{&checkout, &inventory} {
+		member.Source = gateway.Source
+	}
+
+	// The error descends from checkout, but checkout's own parent is missing,
+	// so the subtree rule cannot fire and the zero default rate drops it.
+	partial, err := archive.Accept(incoming(1, checkout, inventory))
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := archive.Snapshot(partial.Generation)
+	dropped, err := before.Read(gateway.TraceID)
+	if err != nil || dropped.Keep || dropped.Decision.Rationale != "default-rate" ||
+		dropped.Decision.PolicyVersion != 1 || dropped.Decision.ServiceSpanID != "" {
+		t.Fatalf("incomplete decision: %+v %v", dropped, err)
+	}
+
+	// Completing the parent produces a new revision whose decision names the
+	// rule version, the checkout service span and the inventory error span.
+	completed, err := archive.Accept(incoming(2, gateway))
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, _ := archive.Snapshot(completed.Generation)
+	kept, err := after.Read(gateway.TraceID)
+	if err != nil || !kept.Keep || kept.Revision.State != assemble.Complete ||
+		kept.Decision.PolicyVersion != 1 || kept.Decision.Rationale != "rule:checkout-subtree" ||
+		kept.Decision.ServiceSpanID != checkout.ID || kept.Decision.ErrorSpanID != inventory.ID {
+		t.Fatalf("completed decision: %+v %v", kept, err)
+	}
+
+	// The earlier revision keeps the decision it was published with.
+	historical, err := before.Read(gateway.TraceID)
+	if err != nil || historical.Keep || historical.Decision.Rationale != "default-rate" ||
+		historical.Decision.ServiceSpanID != "" {
+		t.Fatalf("historical decision: %+v %v", historical, err)
+	}
+
+	// A repeated payload adds no revision and therefore rerates nothing. The
+	// batch still commits, but the stored decision stays the published one.
+	repeat, err := archive.Accept(incoming(3, checkout))
+	if err != nil || repeat.Accepted != 0 || repeat.Repeated != 1 || repeat.Generation != completed.Generation+1 {
+		t.Fatalf("repeat: %+v %v", repeat, err)
+	}
+	latest, _ := archive.Snapshot(0)
+	again, err := latest.Read(gateway.TraceID)
+	if err != nil || again.Revision.Generation != kept.Revision.Generation ||
+		!again.Keep || again.Decision.ServiceSpanID != checkout.ID ||
+		again.Decision.PolicyVersion != 1 || again.Decision.Rationale != "rule:checkout-subtree" {
+		t.Fatalf("repeat decision: %+v %v", again, err)
+	}
+}

@@ -167,6 +167,21 @@ func (g *Graph) Span(id string) (Span, bool) {
 	return span.Clone(), ok
 }
 
+// Facts returns the immutable fields that decisions use without copying the
+// rest of a member.
+type Facts struct {
+	Service string
+	Status  Status
+}
+
+func (g *Graph) Facts(id string) (Facts, bool) {
+	span, ok := g.members[id]
+	if !ok {
+		return Facts{}, false
+	}
+	return Facts{Service: span.Service, Status: span.Status}, true
+}
+
 func (g *Graph) Children(id string) []string {
 	return slices.Clone(g.children[id])
 }
