@@ -30,6 +30,7 @@ Use fresh data directories for the three-hop demo. It computes real spans for th
 | `GET /v1/traces` | Optional `generation`, `from`, `until`, `after`, `service`, `limit`, `kept` | Trace summaries in lexical trace-ID order with I/O counts |
 | `GET /v1/traces/{id}` | Optional `generation`, `service`, `ancestors` (span ID) | Graph, decision, critical path, and optional parent chain |
 | `GET /v1/traces/{id}/history` | Optional `generation` | Revision generations up to the cut |
+| `GET /v1/traces/{id}/origins` | Optional `generation` | First intake batch that contributed each visible span: source, sequence, batch generation, and original frame location |
 | `GET /v1/traces/{id}/diff` | `from` and optional `through` | Differences between two cuts, including resolved parent references |
 | `GET /v1/traces/{id}/topology` | Optional `generation` | Services and inter-service edges of the selected trace |
 | `GET /v1/traces/{id}/spans/{span}/timing` | Optional `generation` | Local interval bands, active child count, exclusive time, and unaligned child clocks |
@@ -46,6 +47,8 @@ The receiver implements `POST /v1/pages`, `GET /v1/pages`, and `GET /v1/pages/{i
 
 A span carries a lower-case nonzero 16-byte trace ID, nonzero 8-byte span ID, optional parent ID, service, operation, source, clock, interval and status. The OTLP subset supports resource `service.name`, optional `spanfoundry.clock`, scope envelopes, completed spans and scalar attributes. Time fields in OTLP are decimal strings. Native spans use `startUnixNano`, `endUnixNano`, `traceId`, `spanId`, `parentSpanId`, `name`, `service`, `source`, `clock`, `status` and optional string `attributes`. Queries use half-open windows over the earliest member start. Clocks within a domain can be compared for local interval overlap. Cross-domain path edges carry an uncertainty marker. Exported path IDs are computed on the shipped projection using inclusive durations.
 
+Provenance names the first committed intake batch that contributed each span, so a visible trace can be traced back to its original sources and frames. Each credential reports the span ID, the batch source and sequence, the commit generation, and the batch frame's file, offset and byte size. The same sequence number reached from different sources is credited separately. A fixed `generation` cut shows credentials only for the members visible at that cut; a late parent joins with its own credential only once a revision contains it. Repeats and seals never rewrite an existing credential, a failed sync leaves no credential for the rolled-back members, and a legitimately resubmitted batch makes its credentials visible together with the committed generation. The online endpoint and `archive origins` read the same archive frames, so an offline reopen reproduces the online result.
+
 The default policy keeps all traces. An activated policy selects the first matching rule, followed by the default deterministic rate. A rule accepts `name`, optional `service`, `requireError`, `onlyComplete`, `minDurationNanos`, and `keep`. A published v1 decision reopens with its original keep bit and unknown rationale.
 
 ## Archive and checks
@@ -57,6 +60,7 @@ bin/spanfoundry archive status -data var/archive
 bin/spanfoundry archive verify -data var/archive
 bin/spanfoundry archive record -data var/archive -generation 1
 bin/spanfoundry archive trace -data var/archive -trace TRACE_ID
+bin/spanfoundry archive origins -data var/archive -trace TRACE_ID
 go test ./...
 go test ./query -run '^$' -bench 'Benchmark(HighFanoutPath|LateParentMerge|LongHistoryWindow)$' -benchtime=3x -benchmem
 ```

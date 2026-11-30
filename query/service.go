@@ -21,15 +21,16 @@ func New(archive *store.Archive) *Service {
 }
 
 type TraceView struct {
-	TraceID    string           `json:"traceId"`
-	Revision   uint64           `json:"revision"`
-	Generation uint64           `json:"viewGeneration"`
-	State      assemble.State   `json:"state"`
-	Decision   sample.Decision  `json:"decision"`
-	Summary    assemble.Summary `json:"summary"`
-	Projection Projection       `json:"graph"`
-	Path       Path             `json:"criticalPath"`
-	Ancestry   *Chain           `json:"ancestry,omitempty"`
+	TraceID    string             `json:"traceId"`
+	Revision   uint64             `json:"revision"`
+	Generation uint64             `json:"viewGeneration"`
+	State      assemble.State     `json:"state"`
+	Decision   sample.Decision    `json:"decision"`
+	Summary    assemble.Summary   `json:"summary"`
+	Projection Projection         `json:"graph"`
+	Path       Path               `json:"criticalPath"`
+	Ancestry   *Chain             `json:"ancestry,omitempty"`
+	Origins    []store.SpanOrigin `json:"origins"`
 }
 
 type TraceRequest struct {
@@ -57,10 +58,12 @@ func (s *Service) Trace(request TraceRequest) (TraceView, error) {
 	if err != nil {
 		return TraceView{}, err
 	}
+	projection := Project(trace.Revision, graph, request.Service)
 	result := TraceView{
 		TraceID: request.ID, Revision: trace.Revision.Generation, Generation: snapshot.Generation,
 		State: trace.Revision.State, Decision: trace.Decision, Summary: graph.Summary(),
-		Projection: Project(trace.Revision, graph, request.Service), Path: Critical(graph),
+		Projection: projection, Path: Critical(graph),
+		Origins: visibleOrigins(trace.Origins, projection),
 	}
 	if request.AncestrySpan != "" {
 		ancestors, err := Ancestors(graph, request.AncestrySpan)
@@ -73,6 +76,25 @@ func (s *Service) Trace(request TraceRequest) (TraceView, error) {
 }
 
 var ErrInvalid = errors.New("invalid query")
+
+// visibleOrigins keeps provenance only for the members a projection shows.
+// An unfiltered projection already contains every visible member.
+func visibleOrigins(origins []store.SpanOrigin, projection Projection) []store.SpanOrigin {
+	result := make([]store.SpanOrigin, 0, len(projection.Members))
+	if len(origins) == len(projection.Members) {
+		return append(result, origins...)
+	}
+	visible := make(map[string]bool, len(projection.Members))
+	for _, member := range projection.Members {
+		visible[member.ID] = true
+	}
+	for _, origin := range origins {
+		if visible[origin.SpanID] {
+			result = append(result, origin)
+		}
+	}
+	return result
+}
 
 type Window struct {
 	From  *int64 `json:"from,omitempty"`

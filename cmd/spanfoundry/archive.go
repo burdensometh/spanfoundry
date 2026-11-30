@@ -19,7 +19,7 @@ type auditOptions struct {
 
 func (out output) archive(args []string) error {
 	if len(args) == 0 {
-		return errors.New("archive <status|record|verify|trace> -data DIR")
+		return errors.New("archive <status|record|verify|trace|origins> -data DIR")
 	}
 	flags := flag.NewFlagSet("archive "+args[0], flag.ContinueOnError)
 	flags.SetOutput(out.stderr)
@@ -32,6 +32,9 @@ func (out output) archive(args []string) error {
 	case "verify":
 		flags.Uint64Var(&opts.through, "through", 0, "inclusive transaction limit for audit totals")
 	case "trace":
+		flags.Uint64Var(&opts.generation, "generation", 0, "view generation, latest if omitted")
+		flags.StringVar(&opts.trace, "trace", "", "trace identifier")
+	case "origins":
 		flags.Uint64Var(&opts.generation, "generation", 0, "view generation, latest if omitted")
 		flags.StringVar(&opts.trace, "trace", "", "trace identifier")
 	default:
@@ -86,6 +89,14 @@ func (out output) printArchive(archive *store.Archive, action string, opts audit
 			return err
 		}
 		return encoder.Encode(trace)
+	case "origins":
+		origins, err := query.New(archive).Origins(query.OriginRequest{
+			ID: opts.trace, Generation: opts.generation,
+		})
+		if err != nil {
+			return err
+		}
+		return encoder.Encode(origins)
 	default:
 		return fmt.Errorf("unknown archive action %q", action)
 	}

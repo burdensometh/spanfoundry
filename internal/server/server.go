@@ -30,6 +30,7 @@ func New(archive *store.Archive, sender *exporter.Sender, logger *slog.Logger) h
 	routes.HandleFunc("GET /v1/traces", api.list)
 	routes.HandleFunc("GET /v1/traces/{id}", api.trace)
 	routes.HandleFunc("GET /v1/traces/{id}/history", api.history)
+	routes.HandleFunc("GET /v1/traces/{id}/origins", api.origins)
 	routes.HandleFunc("GET /v1/traces/{id}/diff", api.diff)
 	routes.HandleFunc("GET /v1/traces/{id}/topology", api.topology)
 	routes.HandleFunc("GET /v1/traces/{id}/spans/{span}/timing", api.timing)

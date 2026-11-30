@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+
+	"spanfoundry/assemble"
 )
 
 type Trace struct {
 	StoredTrace
 	Decision sampleDecision `json:"decision"`
+	Origins  []SpanOrigin   `json:"origins"`
 }
 
 type Snapshot struct {
@@ -26,6 +29,10 @@ type RecordLocation struct {
 	File   string `json:"file"`
 	Offset int64  `json:"offset"`
 	Size   int64  `json:"bytes"`
+}
+
+func (p position) location() RecordLocation {
+	return RecordLocation{File: segmentName(p.Segment + 1), Offset: p.Offset, Size: p.Size}
 }
 
 func (a *Archive) Snapshot(generation uint64) (Snapshot, error) {
@@ -80,6 +87,20 @@ func (a *Archive) readTrace(ref traceRef) (StoredTrace, error) {
 	return r.Traces[ref.ordinal], nil
 }
 
+// originsFor returns the batch provenance of the members visible in a
+// revision, in member order. Spans that have not arrived by the revision are
+// absent; a late parent appears only from the revision that includes it.
+func (a *Archive) originsFor(id string, revision assemble.Revision) []SpanOrigin {
+	members := a.index.origins[id]
+	result := make([]SpanOrigin, 0, len(revision.Members))
+	for _, span := range revision.Members {
+		if origin, ok := members[span.ID]; ok {
+			result = append(result, origin)
+		}
+	}
+	return result
+}
+
 func (s Snapshot) Read(id string) (Trace, error) {
 	a := s.archive
 	a.mu.RLock()
@@ -92,7 +113,13 @@ func (s Snapshot) Read(id string) (Trace, error) {
 		return Trace{}, ErrNotFound
 	}
 	stored, err := a.readTrace(ref)
-	return Trace{StoredTrace: stored, Decision: ref.decision}, err
+	if err != nil {
+		return Trace{}, err
+	}
+	return Trace{
+		StoredTrace: stored, Decision: ref.decision,
+		Origins: a.originsFor(id, stored.Revision),
+	}, nil
 }
 
 func (s Snapshot) IDs(after string) ([]string, error) {
@@ -163,7 +190,10 @@ func (s Snapshot) readForScan(id string) (Trace, int64, error) {
 		return Trace{}, 0, ErrNotFound
 	}
 	trace, err := a.readTrace(ref)
-	return Trace{StoredTrace: trace, Decision: ref.decision}, ref.pos.Size, err
+	return Trace{
+		StoredTrace: trace, Decision: ref.decision,
+		Origins: a.originsFor(id, trace.Revision),
+	}, ref.pos.Size, err
 }
 
 func (a *Archive) Record(generation uint64) (Record, RecordLocation, error) {

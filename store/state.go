@@ -17,6 +17,17 @@ type sourceKey struct {
 	sequence uint64
 }
 
+// SpanOrigin names the first original intake batch that contributed a span.
+// The batch is identified by source and sequence, and its frame is located
+// inside one committed generation of the archive.
+type SpanOrigin struct {
+	SpanID     string         `json:"spanId"`
+	Source     string         `json:"source"`
+	Sequence   uint64         `json:"sequence"`
+	Generation uint64         `json:"generation"`
+	Location   RecordLocation `json:"location"`
+}
+
 type deliveryKey struct {
 	target string
 	pageID string
@@ -38,6 +49,7 @@ type state struct {
 	generation    uint64
 	records       []position
 	traces        map[string][]traceRef
+	origins       map[string]map[string]SpanOrigin
 	sources       map[string]intake.SourceProgress
 	sourceHashes  map[sourceKey]string
 	sourceRecords map[string][]sourceRef
@@ -51,6 +63,7 @@ type state struct {
 func newState() state {
 	return state{
 		traces:        make(map[string][]traceRef),
+		origins:       make(map[string]map[string]SpanOrigin),
 		sources:       make(map[string]intake.SourceProgress),
 		sourceHashes:  make(map[sourceKey]string),
 		sourceRecords: make(map[string][]sourceRef),
@@ -136,6 +149,22 @@ func (s *state) apply(r Record, pos position, decisions map[string]sampleDecisio
 		s.sourceRecords[batch.Source] = append(s.sourceRecords[batch.Source], sourceRef{generation: r.Generation, sequence: batch.Sequence})
 		hash, _ := batch.Fingerprint() // Validated before apply.
 		s.sourceHashes[sourceKey{source: batch.Source, sequence: batch.Sequence}] = hash
+		// The first committed batch to contribute a span owns its origin.
+		// Repeats and seals never replace an existing origin.
+		for _, span := range batch.Spans {
+			members := s.origins[span.TraceID]
+			if members == nil {
+				members = make(map[string]SpanOrigin)
+				s.origins[span.TraceID] = members
+			}
+			if _, exists := members[span.ID]; exists {
+				continue
+			}
+			members[span.ID] = SpanOrigin{
+				SpanID: span.ID, Source: batch.Source, Sequence: batch.Sequence,
+				Generation: r.Generation, Location: pos.location(),
+			}
+		}
 	case PolicyRecord:
 		policy := r.Policy.Clone()
 		s.policies = append(s.policies, policyRef{policy: policy, generation: r.Generation})
