@@ -35,6 +35,7 @@ type policyRef struct {
 }
 
 type state struct {
+	format        int
 	generation    uint64
 	records       []position
 	traces        map[string][]traceRef
@@ -48,8 +49,9 @@ type state struct {
 	checkpoints   map[string]Delivery
 }
 
-func newState() state {
+func newState(format int) state {
 	return state{
+		format:        format,
 		traces:        make(map[string][]traceRef),
 		sources:       make(map[string]intake.SourceProgress),
 		sourceHashes:  make(map[sourceKey]string),
@@ -99,12 +101,21 @@ func (s *state) validate(r Record, replay bool) error {
 		if r.Kind == SealRecord && len(s.traces[rv.TraceID]) == 0 {
 			return errors.New("seal refers to an unknown trace")
 		}
+		if s.format == FormatV2 && rv.Evidence == nil {
+			return errors.New("v2 revision is missing root evidence")
+		}
 		if replay {
 			g, err := assemble.Build(rv)
 			if err != nil {
 				return fmt.Errorf("invalid trace %s: %w", rv.TraceID, err)
 			}
-			if rv.State != assemble.Sealed && rv.State != g.State() {
+			// Each format is replayed under the state rule it was written
+			// with: v1 accepted an absent parent field as a root.
+			want := g.State()
+			if s.format == FormatV1 {
+				want = g.LegacyState()
+			}
+			if rv.State != assemble.Sealed && rv.State != want {
 				return errors.New("stored graph state differs from its members")
 			}
 		}

@@ -65,14 +65,14 @@ type Record struct {
 
 func (r Record) validate(previous uint64) error {
 	if r.Generation == 0 || r.Generation != previous+1 || r.CommittedAt < 0 {
-		return errors.New("invalid v1 operation position or timestamp")
+		return errors.New("invalid record position or timestamp")
 	}
 	switch r.Kind {
 	case BatchRecord:
 		if r.Batch == nil || r.Policy != nil || r.Delivery != nil {
-			return errors.New("invalid v1 batch shape")
+			return errors.New("invalid batch record shape")
 		}
-		// Replay trusts v1's framing plus span invariants. The network
+		// Replay trusts the archive framing plus span invariants. The network
 		// boundary additionally checks the transport source of every span.
 		if !assemble.ValidLabel(r.Batch.Source) || r.Batch.Sequence == 0 ||
 			len(r.Batch.Spans) > intake.MaxBatchSpans {
@@ -85,7 +85,7 @@ func (r Record) validate(previous uint64) error {
 		}
 	case PolicyRecord:
 		if r.Policy == nil || r.Batch != nil || r.Delivery != nil || len(r.Traces) != 0 {
-			return errors.New("invalid v1 policy shape")
+			return errors.New("invalid policy record shape")
 		}
 		if err := r.Policy.Validate(); err != nil {
 			return err
@@ -93,18 +93,18 @@ func (r Record) validate(previous uint64) error {
 	case SealRecord:
 		if len(r.Traces) != 1 || r.Traces[0].Revision.State != assemble.Sealed ||
 			r.Batch != nil || r.Policy != nil || r.Delivery != nil {
-			return errors.New("invalid v1 seal shape")
+			return errors.New("invalid seal record shape")
 		}
 	case DeliveryRecord:
 		if r.Delivery == nil || r.Batch != nil || r.Policy != nil || len(r.Traces) != 0 ||
 			r.Delivery.Generation > previous {
-			return errors.New("invalid v1 delivery shape")
+			return errors.New("invalid delivery record shape")
 		}
 		if err := r.Delivery.Validate(); err != nil {
 			return err
 		}
 	default:
-		return fmt.Errorf("unknown v1 record kind %q", r.Kind)
+		return fmt.Errorf("unknown record kind %q", r.Kind)
 	}
 	if r.Kind == BatchRecord || r.Kind == SealRecord {
 		for i, trace := range r.Traces {

@@ -176,7 +176,7 @@ func (a *Archive) Record(generation uint64) (Record, RecordLocation, error) {
 		return Record{}, RecordLocation{}, ErrNotFound
 	}
 	pos := a.index.records[generation-1]
-	location := RecordLocation{File: segmentName(pos.Segment + 1), Offset: pos.Offset, Size: pos.Size}
+	location := RecordLocation{File: segmentName(pos.Segment+1, a.format), Offset: pos.Offset, Size: pos.Size}
 	r, err := a.readRecord(pos)
 	if err != nil {
 		err = fmt.Errorf("%s at offset %d: %w", location.File, location.Offset, err)

@@ -85,7 +85,7 @@ func (f faultFlags) configure() (store.Fault, error) {
 func (out output) serve(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	flags.SetOutput(out.stderr)
-	dir := flags.String("data", "", "v1 archive directory")
+	dir := flags.String("data", "", "archive directory (v2; run archive migrate on v1 data first)")
 	listen := flags.String("listen", "127.0.0.1:8080", "HTTP listen address")
 	segmentBytes := flags.Int64("segment-bytes", store.DefaultSegmentBytes, "nominal maximum segment size")
 	var configured targets

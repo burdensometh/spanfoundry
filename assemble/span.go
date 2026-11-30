@@ -25,6 +25,22 @@ const (
 	Error Status = "error"
 )
 
+// RootEvidence classifies what a span's wire representation states about its
+// parentage. The span encoding preserves all three cases: an explicit empty
+// parent, an absent parent field, and a declared parent identifier.
+type RootEvidence string
+
+const (
+	// ExplicitRoot means the parent field was present and empty: the span
+	// declared itself a root.
+	ExplicitRoot RootEvidence = "explicit-root"
+	// UnknownRoot means the parent field was absent, so the span's root
+	// evidence is unknown.
+	UnknownRoot RootEvidence = "unknown"
+	// DeclaredParent means the span named a parent identifier.
+	DeclaredParent RootEvidence = "declared-parent"
+)
+
 // Span describes a completed local operation. Times are nanoseconds on the
 // originating clock. A missing parent field and an explicit empty parent are
 // preserved as distinct wire representations.
@@ -107,6 +123,19 @@ func (s Span) Parent() string {
 		return *s.ParentID
 	}
 	return ""
+}
+
+// RootEvidence reports the parentage statement carried by the span's wire
+// representation. A nil parent field and an explicit empty parent both read
+// as no parent, but only the latter is evidence of a true root.
+func (s Span) RootEvidence() RootEvidence {
+	if s.ParentID == nil {
+		return UnknownRoot
+	}
+	if *s.ParentID == "" {
+		return ExplicitRoot
+	}
+	return DeclaredParent
 }
 
 func (s Span) Duration() int64 {

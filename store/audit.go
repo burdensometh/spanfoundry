@@ -50,7 +50,7 @@ func (a *Archive) Verify(through uint64) (Audit, error) {
 		through = a.index.generation
 	}
 	report := Audit{
-		Format: FormatVersion, Generation: through, Records: make(map[Kind]uint64),
+		Format: a.format, Generation: through, Records: make(map[Kind]uint64),
 		Segments: make([]SegmentAudit, 0), Sources: make([]intake.SourceProgress, 0),
 		CheckpointTargets: make([]string, 0),
 	}
@@ -66,7 +66,7 @@ func (a *Archive) Verify(through uint64) (Audit, error) {
 			err = r.validate(generation - 1)
 		}
 		if err != nil {
-			return Audit{}, fmt.Errorf("audit %s:%d: %w", segmentName(pos.Segment+1), pos.Offset, err)
+			return Audit{}, fmt.Errorf("audit %s:%d: %w", segmentName(pos.Segment+1, a.format), pos.Offset, err)
 		}
 		if err := a.checkRevisionIndex(r, pos); err != nil {
 			return Audit{}, err
@@ -74,7 +74,7 @@ func (a *Archive) Verify(through uint64) (Audit, error) {
 		if err := verify.observe(r); err != nil {
 			return Audit{}, err
 		}
-		report.add(r, pos)
+		report.add(r, pos, a.format)
 		if generation == math.MaxUint64 {
 			break
 		}
@@ -138,11 +138,11 @@ func (a *auditState) observe(r Record) error {
 	return nil
 }
 
-func (a *Audit) add(r Record, pos position) {
+func (a *Audit) add(r Record, pos position, format int) {
 	a.Records[r.Kind]++
 	a.Frames++
 	a.FrameBytes += pos.Size
-	name := segmentName(pos.Segment + 1)
+	name := segmentName(pos.Segment+1, format)
 	if len(a.Segments) == 0 || a.Segments[len(a.Segments)-1].Name != name {
 		a.Segments = append(a.Segments, SegmentAudit{Name: name, First: r.Generation})
 	}

@@ -54,6 +54,7 @@ func Merge(previous Revision, traceID string, arrivals []Span, generation uint64
 		next.Members = append(next.Members, span.Clone())
 	}
 	slices.SortFunc(next.Members, SpanOrder)
+	next.Evidence = EvidenceOf(next.Members)
 	graph, err := Build(next)
 	if err != nil {
 		return Change{}, err

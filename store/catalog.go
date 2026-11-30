@@ -26,7 +26,7 @@ func (a *Archive) Status() (Status, error) {
 		return Status{}, ErrClosed
 	}
 	s := Status{
-		Format: FormatVersion, Generation: a.index.generation, Segments: len(a.segments),
+		Format: a.format, Generation: a.index.generation, Segments: len(a.segments),
 		Traces: len(a.index.traces), Policies: len(a.index.policies), Deliveries: len(a.index.deliveries),
 		Sources: make([]intake.SourceProgress, 0, len(a.index.sources)),
 	}
@@ -137,7 +137,7 @@ func (a *Archive) SegmentFiles() ([]string, error) {
 	}
 	names := make([]string, 0, len(a.segments))
 	for i := range a.segments {
-		names = append(names, segmentName(i+1))
+		names = append(names, segmentName(i+1, a.format))
 	}
 	return slices.Clip(names), nil
 }

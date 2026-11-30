@@ -100,7 +100,8 @@ func Critical(graph *assemble.Graph) Path {
 		best[id] = bestSuffix{score: extend(local, greatest), next: winner, local: local}
 	}
 
-	candidates := append(graph.Roots(), graph.Detached()...)
+	candidates := append(graph.Roots(), graph.UnknownRoots()...)
+	candidates = append(candidates, graph.Detached()...)
 	var head string
 	for _, root := range candidates {
 		if head == "" || best[root].score > best[head].score ||
@@ -110,7 +111,7 @@ func Critical(graph *assemble.Graph) Path {
 	}
 	path := Path{
 		Steps: make([]Step, 0), Score: best[head].score, Visited: len(order),
-		Uncertain: len(candidates) != 1 || len(graph.Detached()) > 0,
+		Uncertain: len(candidates) != 1 || len(graph.UnknownRoots()) > 0 || len(graph.Detached()) > 0,
 	}
 	var lastClock string
 	for id := head; id != ""; id = best[id].next {

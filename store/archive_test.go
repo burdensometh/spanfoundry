@@ -28,13 +28,14 @@ func incoming(seq uint64, spans ...assemble.Span) intake.Batch {
 	return intake.Batch{Source: spans[0].Source, Sequence: seq, Spans: spans}
 }
 
-func TestV1RoundTripWithLateSpanAndHistoricalDecision(t *testing.T) {
+func TestV2RoundTripWithLateSpanAndHistoricalDecision(t *testing.T) {
 	dir := t.TempDir()
 	archive, err := store.Open(dir, store.Options{SegmentBytes: 512, Now: func() time.Time { return time.Unix(0, 75) }})
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := span("edge", 1, 1, nil)
+	empty := ""
+	root := span("edge", 1, 1, &empty)
 	child := span("worker", 1, 2, &root.ID)
 	_, err = archive.Activate(sample.Policy{Version: 1, EffectiveAt: 0, DefaultRate: 0})
 	if err != nil {
@@ -78,18 +79,57 @@ func TestV1RoundTripWithLateSpanAndHistoricalDecision(t *testing.T) {
 	if err != nil || !latest.Keep || latest.Revision.State != assemble.Complete {
 		t.Fatalf("latest: %+v %v", latest, err)
 	}
+	if latest.Revision.Evidence[root.ID] != assemble.ExplicitRoot ||
+		latest.Revision.Evidence[child.ID] != assemble.DeclaredParent {
+		t.Fatalf("evidence: %+v", latest.Revision.Evidence)
+	}
 	versions, err := after.History(root.TraceID)
 	if err != nil || !slices.Equal(versions, []uint64{first.Generation, second.Generation}) {
 		t.Fatalf("versions: %v %v", versions, err)
 	}
 	report, err := archive.Verify(0)
-	if err != nil || report.Format != 1 || report.Frames != 4 || len(report.Segments) < 2 ||
+	if err != nil || report.Format != 2 || report.Frames != 4 || len(report.Segments) < 2 ||
 		report.Records[store.BatchRecord] != 2 || report.Retained != 1 || len(report.Sources) != 2 {
 		t.Fatalf("audit: %+v %v", report, err)
 	}
 	records, _, err := archive.Record(second.Generation)
-	if err != nil || len(records.Batch.Spans) != 1 || records.Batch.Spans[0].ParentID != nil {
+	if err != nil || len(records.Batch.Spans) != 1 ||
+		records.Batch.Spans[0].ParentID == nil || *records.Batch.Spans[0].ParentID != "" {
 		t.Fatalf("wire source: %+v %v", records, err)
+	}
+}
+
+func TestSealPublishesEvidence(t *testing.T) {
+	dir := t.TempDir()
+	a, err := store.Open(dir, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty := ""
+	root := span("edge", 5, 1, &empty)
+	if _, err := a.Accept(incoming(1, root)); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := a.Seal(root.TraceID)
+	if err != nil || sealed.State != assemble.Sealed || sealed.Evidence[root.ID] != assemble.ExplicitRoot {
+		t.Fatalf("sealed: %+v %v", sealed, err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err = store.Open(dir, store.Options{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	view, _ := a.Snapshot(0)
+	stored, err := view.Read(root.TraceID)
+	if err != nil || stored.Revision.State != assemble.Sealed ||
+		stored.Revision.Evidence[root.ID] != assemble.ExplicitRoot {
+		t.Fatalf("stored: %+v %v", stored, err)
+	}
+	if _, err := a.Verify(0); err != nil {
+		t.Fatal(err)
 	}
 }
 

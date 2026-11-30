@@ -17,7 +17,7 @@ func encodeOTLP(batch Batch) ([]byte, error) {
 	result := envelope{ResourceSpans: make([]resourceSpans, 0)}
 	var previous resourceKey
 	// Coalesce consecutive resource runs. Crossing a resource boundary
-	// must preserve batch order because v1 fingerprints are order-sensitive.
+	// must preserve batch order because fingerprints are order-sensitive.
 	for _, span := range batch.Spans {
 		key := resourceKey{service: span.Service, clock: span.Clock}
 		if len(result.ResourceSpans) == 0 || key != previous {

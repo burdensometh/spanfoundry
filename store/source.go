@@ -94,11 +94,11 @@ func (a *Archive) sourceBatch(ref sourceRef, source string) (SourceBatch, error)
 		return SourceBatch{}, err
 	}
 	if record.Batch == nil || record.Batch.Source != source || record.Batch.Sequence != ref.sequence {
-		return SourceBatch{}, errors.New("source position differs from its v1 frame")
+		return SourceBatch{}, errors.New("source position differs from its archive frame")
 	}
 	return SourceBatch{
 		Generation: ref.generation, Sequence: ref.sequence, SpanCount: len(record.Batch.Spans),
 		Published: len(record.Traces), CommittedAt: record.CommittedAt,
-		Location: RecordLocation{File: segmentName(pos.Segment + 1), Offset: pos.Offset, Size: pos.Size},
+		Location: RecordLocation{File: segmentName(pos.Segment+1, a.format), Offset: pos.Offset, Size: pos.Size},
 	}, nil
 }

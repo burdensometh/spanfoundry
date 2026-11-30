@@ -24,9 +24,11 @@ func TestSamplingScheduleAndEvaluation(t *testing.T) {
 			t.Fatalf("at %d: got %d want %d", at, have.Version, want)
 		}
 	}
+	empty := ""
 	root := assemble.Span{
 		TraceID: "00000000000000000000000000000001", ID: "0000000000000001", Source: "api",
 		Service: "api", Clock: "remote", Name: "request", Start: 10, End: 20, Status: assemble.Error,
+		ParentID: &empty,
 	}
 	g, err := assemble.Build(assemble.Revision{TraceID: root.TraceID, Members: []assemble.Span{root}})
 	if err != nil {

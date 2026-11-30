@@ -32,7 +32,8 @@ func BenchmarkHighFanoutPath(b *testing.B) {
 }
 
 func BenchmarkLateParentMerge(b *testing.B) {
-	root := querySpan(1, "main", 0, 200000, nil)
+	empty := ""
+	root := querySpan(1, "main", 0, 200000, &empty)
 	spans := make([]assemble.Span, 0, 2048)
 	for i := 2; i <= 2049; i++ {
 		start := int64(i) * 20

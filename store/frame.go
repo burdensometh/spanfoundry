@@ -12,16 +12,30 @@ import (
 )
 
 const (
-	FormatVersion = 1
+	// FormatV1 is the original archive format. It recorded root evidence
+	// only implicitly through the presence of the parent field in each
+	// span's JSON. FormatV2 stores that evidence explicitly on every
+	// revision. FormatVersion is the version this binary writes.
+	FormatV1      = 1
+	FormatV2      = 2
+	FormatVersion = FormatV2
 	MaxFrameBytes = 128 << 20
 	headerBytes   = 8
 )
 
 var (
-	archiveMagic = []byte("SPNFV1\r\n")
-	crcTable     = crc32.MakeTable(crc32.Castagnoli)
-	errTornFrame = errors.New("incomplete frame")
+	archiveMagicV1 = []byte("SPNFV1\r\n")
+	archiveMagicV2 = []byte("SPNFV2\r\n")
+	crcTable       = crc32.MakeTable(crc32.Castagnoli)
+	errTornFrame   = errors.New("incomplete frame")
 )
+
+func magicFor(format int) []byte {
+	if format == FormatV1 {
+		return archiveMagicV1
+	}
+	return archiveMagicV2
+}
 
 type position struct {
 	Segment int
@@ -80,22 +94,23 @@ func readFrame(reader io.ReaderAt, offset, fileSize int64) (Record, int64, error
 		return Record{}, 0, err
 	}
 	if crc32.Checksum(data, crcTable) != checksum {
-		return Record{}, 0, errors.New("v1 frame checksum mismatch")
+		return Record{}, 0, errors.New("archive frame checksum mismatch")
 	}
 	var record Record
 	if err := json.Unmarshal(data, &record); err != nil {
-		return Record{}, 0, fmt.Errorf("decode v1 record: %w", err)
+		return Record{}, 0, fmt.Errorf("decode archive record: %w", err)
 	}
 	return record, size, nil
 }
 
-func checkMagic(file *os.File) error {
-	header := make([]byte, len(archiveMagic))
+func checkMagic(file *os.File, format int) error {
+	magic := magicFor(format)
+	header := make([]byte, len(magic))
 	if _, err := file.ReadAt(header, 0); err != nil {
 		return err
 	}
-	if !bytes.Equal(header, archiveMagic) {
-		return errors.New("unrecognized archive version")
+	if !bytes.Equal(header, magic) {
+		return fmt.Errorf("unrecognized archive version, want v%d", format)
 	}
 	return nil
 }
