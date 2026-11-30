@@ -37,6 +37,22 @@ type sourceRef struct {
 	sequence   uint64
 }
 
+// Pending reports the current durable pending window of a source,
+// including empty holes and held positions. A read-only reopen answers
+// from the replayed hold frames, so positions survive restarts.
+func (a *Archive) Pending(source string) (intake.PendingView, error) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.closed {
+		return intake.PendingView{}, ErrClosed
+	}
+	if _, known := a.index.sources[source]; !known {
+		return intake.PendingView{}, ErrNotFound
+	}
+	view := a.index.pendingView(source)
+	return view, nil
+}
+
 func (s Snapshot) SourceHistory(request SourceRequest) (SourceHistory, error) {
 	if request.Limit <= 0 || request.Limit > MaxSourcePage || request.After > s.Generation {
 		return SourceHistory{}, errors.New("invalid source history page")
@@ -52,15 +68,24 @@ func (s Snapshot) SourceHistory(request SourceRequest) (SourceHistory, error) {
 	if stop == 0 {
 		return SourceHistory{}, ErrNotFound
 	}
+	progress := intake.SourceProgress{Source: request.Source, Batches: uint64(stop)}
+	// Published batches are append-ordered in sourceRecords. The
+	// contiguous cursor and highest published sequence come only from
+	// batches visible inside the requested cut.
+	for _, ref := range refs[:stop] {
+		progress.HighestSequence = max(progress.HighestSequence, ref.sequence)
+	}
+	// Holds beyond the cut can raise the observed highest sequence even
+	// though they are not part of the published history.
+	if current := a.index.sources[request.Source]; current.HighestSequence > progress.HighestSequence {
+		progress.HighestSequence = current.HighestSequence
+	}
+	if len(refs[:stop]) > 0 {
+		progress.NextSequence = refs[:stop][stop-1].sequence + 1
+	}
 	result := SourceHistory{
 		Source: request.Source, Generation: s.Generation,
-		Progress: intake.SourceProgress{Source: request.Source, Batches: uint64(stop)},
-		Batches:  make([]SourceBatch, 0, request.Limit),
-	}
-	// The endpoint reports the highest observed sequence. Commit order
-	// remains authoritative when a source arrives out of order.
-	for _, ref := range refs[:stop] {
-		result.Progress.Highest = max(result.Progress.Highest, ref.sequence)
+		Progress: progress, Batches: make([]SourceBatch, 0, request.Limit),
 	}
 	first := firstSourceAfter(refs[:stop], request.After)
 	end := min(stop, first+request.Limit)

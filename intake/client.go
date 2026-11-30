@@ -67,7 +67,7 @@ func (c *Client) Submit(ctx context.Context, batch Batch) (Receipt, error) {
 		return Receipt{}, err
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusCreated {
+	if response.StatusCode != http.StatusCreated && response.StatusCode != http.StatusAccepted {
 		return Receipt{}, rejection(response)
 	}
 	var receipt Receipt
@@ -78,6 +78,9 @@ func (c *Client) Submit(ctx context.Context, batch Batch) (Receipt, error) {
 		receipt.Generation == 0 || receipt.Accepted < 0 || receipt.Repeated < 0 ||
 		receipt.Accepted > len(batch.Spans) || receipt.Repeated != len(batch.Spans)-receipt.Accepted {
 		return Receipt{}, errors.New("invalid collector receipt")
+	}
+	if response.StatusCode == http.StatusAccepted {
+		receipt.Held = true
 	}
 	return receipt, nil
 }
@@ -154,5 +157,6 @@ func readOTLPReceipt(response *http.Response, batch Batch) (Receipt, error) {
 	return Receipt{
 		Source: batch.Source, Sequence: batch.Sequence, Generation: generation,
 		Accepted: accepted, Repeated: repeated,
+		Held: response.Header.Get("X-SpanFoundry-Held") == "true",
 	}, nil
 }

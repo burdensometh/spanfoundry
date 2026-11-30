@@ -21,12 +21,22 @@ curl -s http://127.0.0.1:8081/v1/pages
 
 Use fresh data directories for the three-hop demo. It computes real spans for the gateway, checkout, and inventory HTTP calls, then submits complete, missing-parent, and late-parent fixtures. Use `spanfoundry submit -input batch.json` to write a native batch at the collector, or add `-otlp` to transmit the same batch through the OTLP JSON entry point.
 
+## Per-source ordered intake
+
+Every source owns a one-based contiguous publish cursor (`nextSequence`). A batch whose sequence equals the cursor publishes immediately; a batch beyond the cursor enters that source's bounded pending area until every earlier sequence arrives. `serve -pending-limit` (default 16) bounds how many beyond-cursor batches one source may hold. When the area is full, only that source is rejected with `429 pending_overflow`; other sources accept and publish normally.
+
+Held batches are durable `hold` frames, separate from published `batch` frames, so their positions survive a reopen. They never appear in graphs, trace listings, sampling decisions, exports, or the published source history. When the hole closes, the collector drains the queue in sequence order, publishing each batch as its own generation and evaluating sampling at release time.
+
+An equal-content resend of a sequence that is already held or published is idempotent: it returns the existing generation and never takes a second pending slot. A different payload at the same sequence is a `409 conflict`. Native held responses use `202 Accepted` with `held:true`; OTLP responses stay `200 OK` and carry an `X-SpanFoundry-Held: true` header. Receipts also report `nextSequence`, the cursor the source must fill next.
+
+`GET /v1/sources/{source}/pending` answers the durable pending window after any reopen: `nextSequence`, `heldBatches`, the configured `pendingLimit`, and one `positions` entry per sequence from the cursor through the highest observed sequence, each with an explicit `accepted` flag. A false flag is a hole the source still has to send; a true flag is a held batch waiting behind it.
+
 ## Collector API
 
 | Request | Parameters or body | Result |
 |---|---|---|
 | `POST /v1/traces` | Narrow OTLP JSON, `X-SpanFoundry-Source` and `X-SpanFoundry-Sequence` | OTLP success JSON with generation and counts in response headers |
-| `POST /v1/batches` | `source`, positive `sequence`, and `spans` | v1 native receipt after sync |
+| `POST /v1/batches` | `source`, positive `sequence`, and `spans` | v1 native receipt after sync; `202` with `held:true` when buffered behind a hole |
 | `GET /v1/traces` | Optional `generation`, `from`, `until`, `after`, `service`, `limit`, `kept` | Trace summaries in lexical trace-ID order with I/O counts |
 | `GET /v1/traces/{id}` | Optional `generation`, `service`, `ancestors` (span ID) | Graph, decision, critical path, and optional parent chain |
 | `GET /v1/traces/{id}/history` | Optional `generation` | Revision generations up to the cut |
@@ -39,6 +49,7 @@ Use fresh data directories for the three-hop demo. It computes real spans for th
 | `POST /v1/export` | Target name, `limit`, optional `generation`, `after`, `service`, `window` | Page, destination receipt, and commit generation |
 | `GET /v1/deliveries`, `GET /v1/deliveries/{target}/checkpoint` | Optional `target` on list | Confirmed pages or latest confirmed cursor for target |
 | `GET /v1/sources/{source}` | Optional `generation`, commit cursor `after`, and `limit` | Source progress and original v1 batch locations |
+| `GET /v1/sources/{source}/pending` | No query parameters | Contiguous cursor, pending limit, and every window position with its accepted flag |
 | `GET /v1/deliveries/{target}/reconcile` | Optional page ID `after` and `limit` | Compares locally confirmed pages with receiver readback |
 | `GET /v1/status`, `GET /v1/archive/{generation}` | No query parameters | Source watermarks or raw decoded transaction and file offset |
 
@@ -61,6 +72,6 @@ go test ./...
 go test ./query -run '^$' -bench 'Benchmark(HighFanoutPath|LateParentMerge|LongHistoryWindow)$' -benchtime=3x -benchmem
 ```
 
-Each segment starts with `SPNFV1\r\n`. Each frame has a big-endian body length and CRC32C, followed by the original JSON transaction. One batch frame includes the original per-source batch and all revisions published by that batch. Other frames record policy changes, seals, and confirmed deliveries. A writable reopen truncates an incomplete final frame and a read-only verify reports it. Complete bad-checksum records fail reopen. The local collector assumes a trusted network or a separately configured authenticating proxy.
+Each segment starts with `SPNFV1\r\n`. Each frame has a big-endian body length and CRC32C, followed by the original JSON transaction. One batch frame includes the original per-source batch and all revisions published by that batch. Hold frames store out-of-order batches that are still buffered behind a sequence hole and carry no graph revisions. Other frames record policy changes, seals, and confirmed deliveries. A writable reopen truncates an incomplete final frame and a read-only verify reports it. Complete bad-checksum records fail reopen. The local collector assumes a trusted network or a separately configured authenticating proxy.
 
 For a disposable archive, `serve` accepts a deterministic fault selected by `-fault-kind`, `-fault-generation`, `-fault-stage before-append|before-sync|after-sync`, and `-fault-mode error|exit`. Error mode before sync rolls back the append. Error mode after sync reports the committed generation. Exit mode stops with code 86 at the selected point, useful at `after-sync` for process-level reopen validation. A crash before a sync has platform-dependent physical persistence.

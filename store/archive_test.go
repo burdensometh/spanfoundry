@@ -40,7 +40,7 @@ func TestV1RoundTripWithLateSpanAndHistoricalDecision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first, err := archive.Accept(incoming(4, child))
+	first, err := archive.Accept(incoming(1, child))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +48,7 @@ func TestV1RoundTripWithLateSpanAndHistoricalDecision(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := archive.Accept(incoming(4, root))
+	second, err := archive.Accept(incoming(1, root))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestSyncFaultSeparatesRolledBackAndCommitted(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	batch := incoming(10, span("edge", 30, 1, nil))
+	batch := incoming(1, span("edge", 30, 1, nil))
 	if _, err := a.Accept(batch); !errors.Is(err, injected) {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func TestSyncFaultSeparatesRolledBackAndCommitted(t *testing.T) {
 	}
 	defer a.Close()
 	s, _ = a.Status()
-	if s.Generation != 1 || s.Traces != 1 || s.Sources[0].Highest != 10 {
+	if s.Generation != 1 || s.Traces != 1 || s.Sources[0].HighestSequence != 1 {
 		t.Fatal(s)
 	}
 }
@@ -212,14 +212,17 @@ func TestConcurrentBatchesPublishDistinctGenerations(t *testing.T) {
 		group.Add(1)
 		go func() {
 			defer group.Done()
-			if _, err := a.Accept(incoming(n, span("ingress", n, 1, nil))); err != nil {
+			// Distinct sources stay independent: one source's hole can
+			// never block another source's publish.
+			item := span(fmt.Sprintf("ingress-%d", n), n, 1, nil)
+			if _, err := a.Accept(incoming(1, item)); err != nil {
 				t.Error(err)
 			}
 		}()
 	}
 	group.Wait()
 	s, err := a.Status()
-	if err != nil || s.Traces != 12 || s.Generation != 12 || s.Sources[0].Highest != 12 {
+	if err != nil || s.Traces != 12 || s.Generation != 12 || len(s.Sources) != 12 {
 		t.Fatalf("status %+v %v", s, err)
 	}
 }

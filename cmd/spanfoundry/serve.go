@@ -45,7 +45,7 @@ type faultFlags struct {
 
 func (f *faultFlags) bind(flags *flag.FlagSet) {
 	flags.StringVar(&f.stage, "fault-stage", "", "inject before-append, before-sync or after-sync")
-	flags.StringVar(&f.kind, "fault-kind", "", "fault on batch, seal, policy or delivery")
+	flags.StringVar(&f.kind, "fault-kind", "", "fault on batch, hold, seal, policy or delivery")
 	flags.StringVar(&f.mode, "fault-mode", "error", "return an I/O error or exit the process")
 	flags.Uint64Var(&f.generation, "fault-generation", 0, "exact transaction generation to interrupt")
 }
@@ -64,7 +64,7 @@ func (f faultFlags) configure() (store.Fault, error) {
 		return nil, errors.New("fault requires a valid stage, explicit generation and error or exit mode")
 	}
 	switch kind {
-	case store.BatchRecord, store.SealRecord, store.PolicyRecord, store.DeliveryRecord:
+	case store.BatchRecord, store.HoldRecord, store.SealRecord, store.PolicyRecord, store.DeliveryRecord:
 	default:
 		return nil, errors.New("fault requires an explicit operation kind")
 	}
@@ -88,6 +88,7 @@ func (out output) serve(ctx context.Context, args []string) error {
 	dir := flags.String("data", "", "v1 archive directory")
 	listen := flags.String("listen", "127.0.0.1:8080", "HTTP listen address")
 	segmentBytes := flags.Int64("segment-bytes", store.DefaultSegmentBytes, "nominal maximum segment size")
+	pendingLimit := flags.Int("pending-limit", store.DefaultPendingLimit, "maximum held out-of-order batches per source")
 	var configured targets
 	var fault faultFlags
 	flags.Var(&configured, "target", "named receiver URL, repeatable")
@@ -98,11 +99,16 @@ func (out output) serve(ctx context.Context, args []string) error {
 	if flags.NArg() != 0 {
 		return errors.New("unexpected serve arguments")
 	}
+	if *pendingLimit < 1 {
+		return errors.New("pending-limit must be positive")
+	}
 	hook, err := fault.configure()
 	if err != nil {
 		return err
 	}
-	archive, err := store.Open(*dir, store.Options{SegmentBytes: *segmentBytes, Fault: hook})
+	archive, err := store.Open(*dir, store.Options{
+		SegmentBytes: *segmentBytes, PendingLimit: *pendingLimit, Fault: hook,
+	})
 	if err != nil {
 		return err
 	}

@@ -33,6 +33,7 @@ type Audit struct {
 
 type auditState struct {
 	sources   map[string]intake.SourceProgress
+	holds     map[sourceKey]bool
 	decisions map[string]bool
 	ledger    deliveryAudit
 }
@@ -56,6 +57,7 @@ func (a *Archive) Verify(through uint64) (Audit, error) {
 	}
 	verify := auditState{
 		sources:   make(map[string]intake.SourceProgress),
+		holds:     make(map[sourceKey]bool),
 		decisions: make(map[string]bool),
 		ledger:    newDeliveryAudit(),
 	}
@@ -96,6 +98,22 @@ func (a *Archive) Verify(through uint64) (Audit, error) {
 		}
 		report.Sources = append(report.Sources, progress)
 	}
+	if through == a.index.generation {
+		live := make(map[sourceKey]bool)
+		for source, refs := range a.index.holds {
+			for _, ref := range refs {
+				live[sourceKey{source: source, sequence: ref.sequence}] = true
+			}
+		}
+		if len(live) != len(verify.holds) {
+			return Audit{}, errors.New("pending holds differ from archive")
+		}
+		for key := range live {
+			if !verify.holds[key] {
+				return Audit{}, fmt.Errorf("pending hold %s:%d differs from archive", key.source, key.sequence)
+			}
+		}
+	}
 	if err := verify.ledger.check(a.index, through == a.index.generation); err != nil {
 		return Audit{}, err
 	}
@@ -121,10 +139,22 @@ func (a *Archive) checkRevisionIndex(r Record, pos position) error {
 
 func (a *auditState) observe(r Record) error {
 	if r.Batch != nil {
+		key := sourceKey{source: r.Batch.Source, sequence: r.Batch.Sequence}
 		progress := a.sources[r.Batch.Source]
 		progress.Source = r.Batch.Source
-		progress.Highest = max(progress.Highest, r.Batch.Sequence)
-		progress.Batches++
+		progress.HighestSequence = max(progress.HighestSequence, r.Batch.Sequence)
+		if r.Kind == HoldRecord {
+			if a.holds[key] {
+				return errors.New("duplicate hold in audit")
+			}
+			a.holds[key] = true
+		} else {
+			// Holds are intake state; only published batches move the
+			// contiguous cursor and the published batch counter.
+			progress.Batches++
+			progress.NextSequence = max(progress.NextSequence, r.Batch.Sequence)
+			delete(a.holds, key)
+		}
 		a.sources[r.Batch.Source] = progress
 	}
 	if r.Delivery != nil {

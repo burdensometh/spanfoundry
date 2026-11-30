@@ -59,9 +59,15 @@ func (a *API) accept(w http.ResponseWriter, r *http.Request, batch intake.Batch,
 	w.Header().Set("X-SpanFoundry-Generation", strconv.FormatUint(receipt.Generation, 10))
 	w.Header().Set("X-SpanFoundry-Accepted", strconv.Itoa(receipt.Accepted))
 	w.Header().Set("X-SpanFoundry-Repeated", strconv.Itoa(receipt.Repeated))
+	w.Header().Set("X-SpanFoundry-Held", strconv.FormatBool(receipt.Held))
 	if otlp {
 		send(w, http.StatusOK, struct{}{})
 		return
 	}
-	send(w, http.StatusCreated, receipt)
+	// A held batch is durably buffered but not published yet.
+	status := http.StatusCreated
+	if receipt.Held {
+		status = http.StatusAccepted
+	}
+	send(w, status, receipt)
 }

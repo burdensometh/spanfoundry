@@ -13,6 +13,7 @@ type Kind string
 
 const (
 	BatchRecord    Kind = "batch"
+	HoldRecord     Kind = "hold"
 	PolicyRecord   Kind = "policy"
 	SealRecord     Kind = "seal"
 	DeliveryRecord Kind = "delivery"
@@ -63,6 +64,21 @@ type Record struct {
 	Delivery    *Delivery      `json:"delivery,omitempty"`
 }
 
+func validateBatchHeader(batch *intake.Batch) error {
+	// Replay trusts v1's framing plus span invariants. The network
+	// boundary additionally checks the transport source of every span.
+	if !assemble.ValidLabel(batch.Source) || batch.Sequence == 0 ||
+		len(batch.Spans) > intake.MaxBatchSpans {
+		return errors.New("invalid stored batch header")
+	}
+	for _, span := range batch.Spans {
+		if err := span.Validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r Record) validate(previous uint64) error {
 	if r.Generation == 0 || r.Generation != previous+1 || r.CommittedAt < 0 {
 		return errors.New("invalid v1 operation position or timestamp")
@@ -72,16 +88,18 @@ func (r Record) validate(previous uint64) error {
 		if r.Batch == nil || r.Policy != nil || r.Delivery != nil {
 			return errors.New("invalid v1 batch shape")
 		}
-		// Replay trusts v1's framing plus span invariants. The network
-		// boundary additionally checks the transport source of every span.
-		if !assemble.ValidLabel(r.Batch.Source) || r.Batch.Sequence == 0 ||
-			len(r.Batch.Spans) > intake.MaxBatchSpans {
-			return errors.New("invalid stored batch header")
+		if err := validateBatchHeader(r.Batch); err != nil {
+			return err
 		}
-		for _, span := range r.Batch.Spans {
-			if err := span.Validate(); err != nil {
-				return err
-			}
+	case HoldRecord:
+		// A held batch is durable intake state. It carries no graph
+		// revisions: held spans stay invisible until the hole closes and
+		// the batch is published through a separate batch record.
+		if r.Batch == nil || r.Policy != nil || r.Delivery != nil || len(r.Traces) != 0 {
+			return errors.New("invalid v1 hold shape")
+		}
+		if err := validateBatchHeader(r.Batch); err != nil {
+			return err
 		}
 	case PolicyRecord:
 		if r.Policy == nil || r.Batch != nil || r.Delivery != nil || len(r.Traces) != 0 {

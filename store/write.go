@@ -10,6 +10,12 @@ import (
 	"spanfoundry/sample"
 )
 
+var ErrStaleSequence = errors.New("batch sequence precedes the contiguous source cursor")
+
+// Accept enforces per-source contiguous publishing. A batch at the source
+// cursor publishes immediately; a batch beyond the cursor enters the
+// source pending area until the hole closes. Overflow rejects only the
+// affected source, and identical resends never take a second slot.
 func (a *Archive) Accept(batch intake.Batch) (intake.Receipt, error) {
 	if err := batch.Validate(); err != nil {
 		return intake.Receipt{}, err
@@ -20,20 +26,128 @@ func (a *Archive) Accept(batch intake.Batch) (intake.Receipt, error) {
 	if err := a.writable(); err != nil {
 		return intake.Receipt{}, err
 	}
+	// An equal-content resend of an already handled sequence is
+	// idempotent: it reports the existing position without another slot.
+	// A different payload at the same sequence remains a hard conflict.
+	if receipt, repeated, err := a.duplicateReceipt(batch); err != nil {
+		return receipt, err
+	} else if repeated {
+		return receipt, nil
+	}
 	if err := a.checkBatchKey(batch); err != nil {
 		return intake.Receipt{}, err
 	}
+	cursor := a.index.nextSequence(batch.Source)
+	switch {
+	case batch.Sequence > cursor:
+		return a.acceptHold(batch)
+	case batch.Sequence < cursor:
+		// An unseen sequence behind the cursor can never be ordered in;
+		// equal-content resends were already handled above.
+		return intake.Receipt{}, ErrStaleSequence
+	}
+	receipt, err := a.publishBatch(batch)
+	if err != nil && !errors.Is(err, ErrAlreadyCommitted) {
+		return intake.Receipt{}, err
+	}
+	if drainErr := a.drainHolds(batch.Source, &receipt); drainErr != nil {
+		return receipt, drainErr
+	}
+	return receipt, err
+}
+
+// duplicateReceipt answers equal-content resends. Published sequences
+// return their original generation; held sequences return the hold frame
+// so clients can retry safely after an interrupted response.
+func (a *Archive) duplicateReceipt(batch intake.Batch) (intake.Receipt, bool, error) {
+	hash, err := batch.Fingerprint()
+	if err != nil {
+		return intake.Receipt{}, false, err
+	}
+	old, exists := a.index.sourceHashes[sourceKey{source: batch.Source, sequence: batch.Sequence}]
+	if !exists || old != hash {
+		return intake.Receipt{}, false, nil
+	}
+	for _, ref := range a.index.sourceRecords[batch.Source] {
+		if ref.sequence == batch.Sequence {
+			return intake.Receipt{
+				Source: batch.Source, Sequence: batch.Sequence, Generation: ref.generation,
+				Repeated: len(batch.Spans), NextSequence: a.index.nextSequence(batch.Source),
+			}, true, nil
+		}
+	}
+	for _, ref := range a.index.holds[batch.Source] {
+		if ref.sequence == batch.Sequence {
+			return intake.Receipt{
+				Source: batch.Source, Sequence: batch.Sequence, Generation: ref.generation,
+				Repeated: len(batch.Spans), Held: true, NextSequence: a.index.nextSequence(batch.Source),
+			}, true, nil
+		}
+	}
+	return intake.Receipt{}, false, nil
+}
+
+func (a *Archive) acceptHold(batch intake.Batch) (intake.Receipt, error) {
+	if a.index.heldCount(batch.Source) >= a.index.pendingLimit {
+		return intake.Receipt{}, ErrPendingOverflow
+	}
+	record := a.newRecord(HoldRecord)
+	record.Batch = &batch
+	if err := a.append(record, nil); err != nil {
+		if errors.Is(err, ErrAlreadyCommitted) {
+			return intake.Receipt{
+				Source: batch.Source, Sequence: batch.Sequence, Generation: record.Generation,
+				Repeated: len(batch.Spans), Held: true, NextSequence: a.index.nextSequence(batch.Source),
+			}, err
+		}
+		return intake.Receipt{}, err
+	}
+	return intake.Receipt{
+		Source: batch.Source, Sequence: batch.Sequence, Generation: record.Generation,
+		Held: true, NextSequence: a.index.nextSequence(batch.Source),
+	}, nil
+}
+
+// publishBatch merges one batch at the contiguous cursor into the graph
+// and appends a normal batch frame with its sampling decisions.
+func (a *Archive) publishBatch(batch intake.Batch) (intake.Receipt, error) {
 	record := a.newRecord(BatchRecord)
 	record.Batch = &batch
 	receipt, decisions, err := a.mergeBatch(&record)
 	if err != nil {
 		return intake.Receipt{}, err
 	}
+	receipt.NextSequence = a.index.nextSequence(batch.Source)
 	err = a.append(record, decisions)
 	if err != nil && !errors.Is(err, ErrAlreadyCommitted) {
 		return intake.Receipt{}, err
 	}
+	receipt.NextSequence = a.index.nextSequence(batch.Source)
 	return receipt, err
+}
+
+// drainHolds publishes every held batch whose hole just closed, in
+// sequence order. Each release is its own durable generation, so a crash
+// mid-drain resumes from the surviving holds on reopen.
+func (a *Archive) drainHolds(source string, receipt *intake.Receipt) error {
+	for {
+		held := a.index.holds[source]
+		if len(held) == 0 || held[0].sequence != a.index.nextSequence(source) {
+			return nil
+		}
+		record, err := a.readRecord(held[0].pos)
+		if err != nil {
+			return err
+		}
+		released, publishErr := a.publishBatch(record.Batch.Clone())
+		if publishErr != nil && !errors.Is(publishErr, ErrAlreadyCommitted) {
+			return publishErr
+		}
+		*receipt = released
+		if publishErr != nil {
+			return publishErr
+		}
+	}
 }
 
 func (a *Archive) checkBatchKey(batch intake.Batch) error {

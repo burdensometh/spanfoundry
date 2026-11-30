@@ -46,3 +46,21 @@ func (a *API) source(w http.ResponseWriter, r *http.Request) {
 	}
 	send(w, http.StatusOK, view)
 }
+
+func (a *API) pending(w http.ResponseWriter, r *http.Request) {
+	source := r.PathValue("source")
+	if !assemble.ValidLabel(source) {
+		bad(w, errors.New("invalid source identity"))
+		return
+	}
+	if _, err := parseArgs(r); err != nil {
+		bad(w, err)
+		return
+	}
+	view, err := a.archive.Pending(source)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	send(w, http.StatusOK, view)
+}

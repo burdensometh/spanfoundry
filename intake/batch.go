@@ -25,17 +25,43 @@ type Batch struct {
 }
 
 type Receipt struct {
-	Source     string `json:"source"`
-	Sequence   uint64 `json:"sequence"`
-	Generation uint64 `json:"generation"`
-	Accepted   int    `json:"accepted"`
-	Repeated   int    `json:"repeated"`
+	Source       string `json:"source"`
+	Sequence     uint64 `json:"sequence"`
+	Generation   uint64 `json:"generation"`
+	Accepted     int    `json:"accepted"`
+	Repeated     int    `json:"repeated"`
+	Held         bool   `json:"held"`
+	NextSequence uint64 `json:"nextSequence"`
 }
 
+// SourceProgress reports the contiguous publish cursor of one source.
+// Batches counts only batches that left the pending area and were
+// published. HighestSequence is the greatest observed sequence, including
+// batches still held behind a hole.
 type SourceProgress struct {
-	Source  string `json:"source"`
-	Highest uint64 `json:"highestSequence"`
-	Batches uint64 `json:"batches"`
+	Source          string `json:"source"`
+	NextSequence    uint64 `json:"nextSequence"`
+	HighestSequence uint64 `json:"highestSequence"`
+	Batches         uint64 `json:"batches"`
+}
+
+// PendingPosition describes one sequence between the contiguous publish
+// cursor and the highest observed sequence. Accepted marks whether the
+// batch for this sequence is currently held in the source pending area.
+type PendingPosition struct {
+	Sequence uint64 `json:"sequence"`
+	Accepted bool   `json:"accepted"`
+}
+
+// PendingView is the durable pending state of one source. Positions cover
+// every sequence from NextSequence through HighestSequence in order, so
+// the holes a source must refill are explicitly queryable after reopen.
+type PendingView struct {
+	Source       string            `json:"source"`
+	NextSequence uint64            `json:"nextSequence"`
+	Held         int               `json:"heldBatches"`
+	Limit        int               `json:"pendingLimit"`
+	Positions    []PendingPosition `json:"positions"`
 }
 
 func (b Batch) Validate() error {

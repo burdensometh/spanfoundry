@@ -25,6 +25,7 @@ func New(archive *store.Archive, sender *exporter.Sender, logger *slog.Logger) h
 	routes.HandleFunc("GET /healthz", api.health)
 	routes.HandleFunc("GET /v1/status", api.status)
 	routes.HandleFunc("GET /v1/sources/{source}", api.source)
+	routes.HandleFunc("GET /v1/sources/{source}/pending", api.pending)
 	routes.HandleFunc("POST /v1/batches", api.acceptNative)
 	routes.HandleFunc("POST /v1/traces", api.acceptOTLP)
 	routes.HandleFunc("GET /v1/traces", api.list)
@@ -83,11 +84,15 @@ func classify(err error) (int, string, string) {
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, exporter.ErrTarget):
 		return http.StatusNotFound, "not_found", err.Error()
 	case errors.Is(err, assemble.ErrConflict), errors.Is(err, assemble.ErrSealed),
-		errors.Is(err, store.ErrSourceConflict), errors.Is(err, sample.ErrPolicyVersion),
+		errors.Is(err, store.ErrSourceConflict), errors.Is(err, store.ErrStaleSequence),
+		errors.Is(err, sample.ErrPolicyVersion),
 		errors.Is(err, store.ErrDeliveryConflict):
 		return http.StatusConflict, "conflict", err.Error()
 	case errors.Is(err, assemble.ErrInvalidGraph):
 		return http.StatusUnprocessableEntity, "invalid_graph", err.Error()
+	case errors.Is(err, store.ErrPendingOverflow):
+		// The bound is per source: the other sources keep publishing.
+		return http.StatusTooManyRequests, "pending_overflow", err.Error()
 	case errors.Is(err, exporter.ErrPayloadTooLarge):
 		return http.StatusRequestEntityTooLarge, "page_too_large", err.Error()
 	case errors.Is(err, exporter.ErrDestination):

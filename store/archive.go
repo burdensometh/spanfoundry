@@ -17,6 +17,7 @@ import (
 )
 
 const DefaultSegmentBytes = 8 << 20
+const DefaultPendingLimit = 16
 
 var (
 	ErrClosed           = errors.New("archive is closed")
@@ -50,6 +51,9 @@ type Fault func(Event) error
 
 type Options struct {
 	SegmentBytes int64
+	// PendingLimit bounds how many beyond-cursor batches one source may
+	// hold waiting for holes. Zero selects DefaultPendingLimit.
+	PendingLimit int
 	ReadOnly     bool
 	Now          func() time.Time
 	Fault        Fault
@@ -81,6 +85,12 @@ func Open(dir string, opts Options) (*Archive, error) {
 	if opts.SegmentBytes < int64(len(archiveMagic)+headerBytes+1) {
 		return nil, errors.New("segment bound too small")
 	}
+	if opts.PendingLimit == 0 {
+		opts.PendingLimit = DefaultPendingLimit
+	}
+	if opts.PendingLimit < 1 {
+		return nil, errors.New("pending limit must be positive")
+	}
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
@@ -94,7 +104,7 @@ func Open(dir string, opts Options) (*Archive, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &Archive{dir: dir, lock: lock, opts: opts, index: newState()}
+	a := &Archive{dir: dir, lock: lock, opts: opts, index: newState(opts.PendingLimit)}
 	if err := a.load(); err != nil {
 		_ = a.release()
 		return nil, err
