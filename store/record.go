@@ -114,11 +114,38 @@ func (r Record) validate(previous uint64) error {
 			if trace.Revision.Generation != r.Generation {
 				return errors.New("revision generation differs from transaction")
 			}
+			if err := validateRevisionShape(trace.Revision, r.Kind); err != nil {
+				return err
+			}
 			if r.Kind == BatchRecord && trace.Revision.State != assemble.Complete &&
 				trace.Revision.State != assemble.Incomplete {
 				return errors.New("unsuitable state for span transaction")
 			}
 		}
+	}
+	return nil
+}
+
+func validateRevisionShape(rv assemble.Revision, kind Kind) error {
+	if rv.IsDelta() {
+		if kind == SealRecord {
+			return errors.New("seal must be a full snapshot revision")
+		}
+		if rv.BaseGeneration >= rv.Generation || len(rv.Members) != 0 || len(rv.Added) == 0 {
+			return errors.New("invalid v1 delta revision shape")
+		}
+		for _, span := range rv.Added {
+			if err := span.Validate(); err != nil {
+				return err
+			}
+			if span.TraceID != rv.TraceID {
+				return errors.New("delta span belongs to another trace")
+			}
+		}
+		return nil
+	}
+	if len(rv.Added) != 0 {
+		return errors.New("snapshot revision cannot carry an added-span list")
 	}
 	return nil
 }

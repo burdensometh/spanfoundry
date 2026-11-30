@@ -14,9 +14,16 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"spanfoundry/assemble"
 )
 
 const DefaultSegmentBytes = 8 << 20
+
+// DefaultDeltaLimit bounds how many delta frames may extend one snapshot
+// before the next revision is written as a full snapshot again. The cap keeps
+// generational read-back to a short chain even for long-lived traces.
+const DefaultDeltaLimit = 16
 
 var (
 	ErrClosed           = errors.New("archive is closed")
@@ -53,6 +60,11 @@ type Options struct {
 	ReadOnly     bool
 	Now          func() time.Time
 	Fault        Fault
+	// DeltaLimit is the number of consecutive delta revisions permitted per
+	// trace before another full snapshot is written. Zero uses
+	// DefaultDeltaLimit; -1 disables deltas and stores every revision as a
+	// full snapshot, matching the pre-delta v1 baseline format.
+	DeltaLimit int
 }
 
 type segment struct {
@@ -83,6 +95,12 @@ func Open(dir string, opts Options) (*Archive, error) {
 	}
 	if opts.Now == nil {
 		opts.Now = time.Now
+	}
+	if opts.DeltaLimit == 0 {
+		opts.DeltaLimit = DefaultDeltaLimit
+	}
+	if opts.DeltaLimit < -1 {
+		return nil, errors.New("delta limit cannot be negative")
 	}
 	if !opts.ReadOnly {
 		if err := os.MkdirAll(dir, 0750); err != nil {
@@ -193,10 +211,67 @@ func (a *Archive) scan(part *segment, index int, last bool) error {
 		if err := a.index.validate(record, true); err != nil {
 			return fmt.Errorf("offset %d: %w", offset, err)
 		}
+		if err := a.verifyMaterialized(record); err != nil {
+			return fmt.Errorf("offset %d: %w", offset, err)
+		}
 		a.index.apply(record, pos, nil)
 		offset += bytes
 	}
 	return nil
+}
+
+// verifyMaterialized rebuilds every delta revision published by record from
+// its base chain, proving that a delta frame can still read back the complete
+// member set and that the stored state matches the rebuilt graph.
+func (a *Archive) verifyMaterialized(record Record) error {
+	for _, stored := range record.Traces {
+		if !stored.Revision.IsDelta() {
+			continue
+		}
+		id := stored.Revision.TraceID
+		// Earlier revisions are already indexed; the current delta is passed
+		// directly as the chain head.
+		chain, err := a.replayChain(stored.Revision, a.index.traces[id])
+		if err != nil {
+			return fmt.Errorf("trace %s: %w", id, err)
+		}
+		full, err := assemble.Materialize(chain...)
+		if err != nil {
+			return fmt.Errorf("trace %s: %w", id, err)
+		}
+		graph, err := assemble.Build(full)
+		if err != nil {
+			return fmt.Errorf("trace %s: %w", id, err)
+		}
+		if full.State != graph.State() {
+			return fmt.Errorf("trace %s: stored graph state differs from its members", id)
+		}
+	}
+	return nil
+}
+
+// replayChain assembles the revision chain for a freshly scanned delta using
+// only earlier, already indexed frames plus the delta itself.
+func (a *Archive) replayChain(delta assemble.Revision, refs []traceRef) ([]assemble.Revision, error) {
+	chain := []assemble.Revision{delta}
+	cursor := delta.BaseGeneration
+	for cursor != 0 {
+		ref, ok := at(refs, cursor)
+		if !ok || ref.generation != cursor {
+			return nil, fmt.Errorf("missing base revision %d", cursor)
+		}
+		stored, err := a.readStoredTrace(ref)
+		if err != nil {
+			return nil, err
+		}
+		chain = append(chain, stored.Revision)
+		if !stored.Revision.IsDelta() {
+			break
+		}
+		cursor = stored.Revision.BaseGeneration
+	}
+	slicesReverse(chain)
+	return chain, nil
 }
 
 func truncateSync(part *segment, offset int64) error {

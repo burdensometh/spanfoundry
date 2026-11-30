@@ -22,7 +22,19 @@ type Revision struct {
 	TraceID    string `json:"traceId"`
 	Generation uint64 `json:"generation"`
 	State      State  `json:"state"`
-	Members    []Span `json:"members"`
+	Members    []Span `json:"members,omitempty"`
+	// BaseGeneration names the earlier revision whose members this one
+	// extends. Zero marks a full snapshot that carries every member itself.
+	// A delta revision stores only the spans that arrived at Generation in
+	// Added; the complete member set is the base chain plus Added.
+	BaseGeneration uint64 `json:"baseGeneration,omitempty"`
+	Added          []Span `json:"added,omitempty"`
+}
+
+// IsDelta reports whether the revision stores only its newly arrived spans
+// and requires its base chain to be read back for a complete member set.
+func (r Revision) IsDelta() bool {
+	return r.BaseGeneration != 0
 }
 
 type Edge struct {
@@ -203,5 +215,91 @@ func (r Revision) Clone() Revision {
 	for _, span := range r.Members {
 		copy.Members = append(copy.Members, span.Clone())
 	}
+	copy.Added = make([]Span, 0, len(r.Added))
+	for _, span := range r.Added {
+		copy.Added = append(copy.Added, span.Clone())
+	}
 	return copy
+}
+
+// Materialize combines a revision chain, oldest first, into a full snapshot
+// revision carrying every member. Every entry except the first may be a
+// delta; the first entry must be a full snapshot. The result keeps the
+// head's generation and state and orders members with SpanOrder.
+func Materialize(chain ...Revision) (Revision, error) {
+	if len(chain) == 0 {
+		return Revision{}, errors.New("empty revision chain")
+	}
+	union := make(map[string]Span)
+	var head Revision
+	for i, revision := range chain {
+		if i == 0 {
+			if revision.IsDelta() {
+				return Revision{}, fmt.Errorf("%w: revision chain starts without a snapshot", ErrInvalidGraph)
+			}
+		} else if revision.IsDelta() && revision.BaseGeneration != head.Generation {
+			return Revision{}, fmt.Errorf("%w: revision chain base %d does not follow %d",
+				ErrInvalidGraph, revision.BaseGeneration, head.Generation)
+		}
+		members := revision.Members
+		if revision.IsDelta() {
+			members = revision.Added
+		}
+		if !revision.IsDelta() && i != 0 {
+			// A periodic full snapshot restarts the accumulation: it already
+			// carries every member visible at its generation.
+			union = make(map[string]Span, len(members))
+		}
+		for _, span := range members {
+			if span.TraceID != revision.TraceID {
+				return Revision{}, errors.New("mixed trace in revision")
+			}
+			if old, exists := union[span.ID]; exists {
+				if !old.Equal(span) {
+					return Revision{}, fmt.Errorf("%w: %s", ErrConflict, span.ID)
+				}
+				continue
+			}
+			union[span.ID] = span.Clone()
+		}
+		head = revision
+	}
+	result := Revision{
+		TraceID: head.TraceID, Generation: head.Generation, State: head.State,
+		Members: make([]Span, 0, len(union)),
+	}
+	for _, span := range union {
+		result.Members = append(result.Members, span)
+	}
+	slices.SortFunc(result.Members, SpanOrder)
+	graph, err := Build(result)
+	if err != nil {
+		return Revision{}, err
+	}
+	// Re-derive the state from the rebuilt member set: a sealed snapshot is
+	// the only revision whose state may outrank its graph, and sealed
+	// revisions are always full snapshots at the chain head.
+	if head.State == Sealed {
+		result.State = Sealed
+	} else {
+		result.State = graph.State()
+	}
+	return result, nil
+}
+
+// Delta builds a revision that stores only arrivals against base, which must
+// be a full snapshot of the same trace at an earlier generation.
+func Delta(base Revision, traceID string, arrivals []Span, generation uint64, state State) Revision {
+	added := make([]Span, 0, len(arrivals))
+	for _, span := range arrivals {
+		added = append(added, span.Clone())
+	}
+	slices.SortFunc(added, SpanOrder)
+	return Revision{
+		TraceID:        traceID,
+		Generation:     generation,
+		State:          state,
+		BaseGeneration: base.Generation,
+		Added:          added,
+	}
 }

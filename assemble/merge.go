@@ -13,6 +13,9 @@ type Change struct {
 	Graph    *Graph
 	Added    int
 	Repeated int
+	// NewSpans holds the spans first seen in this revision, in SpanOrder,
+	// which is exactly the payload of a delta frame.
+	NewSpans []Span
 }
 
 func Merge(previous Revision, traceID string, arrivals []Span, generation uint64) (Change, error) {
@@ -23,8 +26,10 @@ func Merge(previous Revision, traceID string, arrivals []Span, generation uint64
 		return Change{}, errors.New("previous revision belongs to another trace")
 	}
 	union := make(map[string]Span, len(previous.Members)+len(arrivals))
+	previousMembers := make(map[string]struct{}, len(previous.Members))
 	for _, span := range previous.Members {
 		union[span.ID] = span
+		previousMembers[span.ID] = struct{}{}
 	}
 	added, repeated := 0, 0
 	for _, span := range arrivals {
@@ -50,16 +55,23 @@ func Merge(previous Revision, traceID string, arrivals []Span, generation uint64
 
 	next := Revision{TraceID: traceID, Generation: generation}
 	next.Members = make([]Span, 0, len(union))
+	newSpans := make([]Span, 0, added)
 	for _, span := range union {
 		next.Members = append(next.Members, span.Clone())
+		if _, existed := previousMembers[span.ID]; !existed {
+			newSpans = append(newSpans, span.Clone())
+		}
 	}
 	slices.SortFunc(next.Members, SpanOrder)
+	slices.SortFunc(newSpans, SpanOrder)
 	graph, err := Build(next)
 	if err != nil {
 		return Change{}, err
 	}
 	next.State = graph.State()
-	return Change{Revision: next, Graph: graph, Added: added, Repeated: repeated}, nil
+	return Change{
+		Revision: next, Graph: graph, Added: added, Repeated: repeated, NewSpans: newSpans,
+	}, nil
 }
 
 func Seal(previous Revision, generation uint64) (Revision, error) {

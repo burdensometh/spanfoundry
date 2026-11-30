@@ -99,6 +99,20 @@ func (s *state) validate(r Record, replay bool) error {
 		if r.Kind == SealRecord && len(s.traces[rv.TraceID]) == 0 {
 			return errors.New("seal refers to an unknown trace")
 		}
+		if rv.IsDelta() {
+			if _, exists := at(s.traces[rv.TraceID], rv.BaseGeneration); !exists {
+				return fmt.Errorf("trace %s delta base revision %d is unknown", rv.TraceID, rv.BaseGeneration)
+			}
+			// A delta frame is internally consistent when its own spans are
+			// valid; the full materialization is checked by replay callers
+			// that can walk the on-disk base chain.
+			for _, span := range rv.Added {
+				if err := span.Validate(); err != nil {
+					return fmt.Errorf("invalid trace %s: %w", rv.TraceID, err)
+				}
+			}
+			continue
+		}
 		if replay {
 			g, err := assemble.Build(rv)
 			if err != nil {

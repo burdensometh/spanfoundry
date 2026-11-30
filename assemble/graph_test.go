@@ -85,3 +85,51 @@ func TestSpanCopiesMutableParts(t *testing.T) {
 		t.Fatal(again)
 	}
 }
+
+func TestMaterializeDeltaChainAndSnapshotRestart(t *testing.T) {
+	root := member(9, 1, nil)
+	first, err := Merge(Revision{}, root.TraceID, []Span{root}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mid := member(9, 2, &root.ID)
+	second, err := Merge(first.Revision, root.TraceID, []Span{mid}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delta := Delta(first.Revision, root.TraceID, second.NewSpans, 2, second.Revision.State)
+	materialized, err := Materialize(first.Revision, delta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(materialized.Members) != 2 || materialized.Generation != 2 {
+		t.Fatalf("delta chain materialization: %+v", materialized)
+	}
+
+	// A later full snapshot restarts the chain and must dominate earlier
+	// accumulated members rather than be treated as an unbased delta.
+	third := member(9, 3, &root.ID)
+	merged, err := Merge(second.Revision, root.TraceID, []Span{third}, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fullSnapshot := merged.Revision // carries all three members, no base link
+	restarted, err := Materialize(first.Revision, delta, fullSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(restarted.Members) != 3 || restarted.IsDelta() {
+		t.Fatalf("snapshot restart: %+v", restarted)
+	}
+
+	// A chain that begins with a delta is rejected.
+	if _, err := Materialize(delta); err == nil {
+		t.Fatal("delta-first chain must fail")
+	}
+	// A broken base link is rejected.
+	broken := delta
+	broken.BaseGeneration = 99
+	if _, err := Materialize(first.Revision, broken); err == nil {
+		t.Fatal("chain with a missing base must fail")
+	}
+}

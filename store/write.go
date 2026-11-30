@@ -86,9 +86,53 @@ func (a *Archive) mergeBatch(r *Record) (intake.Receipt, map[string]sampleDecisi
 		}
 		decision := sample.Evaluate(policy, change.Graph)
 		decisions[id] = decision
-		r.Traces = append(r.Traces, StoredTrace{Revision: change.Revision, Keep: decision.Keep})
+		r.Traces = append(r.Traces, StoredTrace{
+			Revision: a.storeRevision(previous, change),
+			Keep:     decision.Keep,
+		})
 	}
 	return receipt, decisions, nil
+}
+
+// storeRevision chooses between a full snapshot and a delta frame. The first
+// revision of a trace is always a snapshot. Later revisions become deltas
+// that carry only the spans added by this transaction, until the chain
+// reaches the configured limit and another snapshot anchors the history.
+func (a *Archive) storeRevision(previous assemble.Revision, change assemble.Change) assemble.Revision {
+	if previous.TraceID == "" || a.snapshotDue(change.Revision.TraceID) {
+		return change.Revision
+	}
+	return assemble.Delta(previous, change.Revision.TraceID, change.NewSpans,
+		change.Revision.Generation, change.Revision.State)
+}
+
+// snapshotDue reports whether the trace's next revision must be a full
+// snapshot: either the current head is itself a snapshot at the limit, or the
+// chain of consecutive deltas has reached DeltaLimit. A DeltaLimit of -1
+// forces snapshot-only storage, matching the pre-delta v1 baseline.
+func (a *Archive) snapshotDue(id string) bool {
+	if a.opts.DeltaLimit == -1 {
+		return true
+	}
+	refs := a.index.traces[id]
+	if len(refs) == 0 || a.opts.DeltaLimit == 0 {
+		return true
+	}
+	deltas := 0
+	for i := len(refs) - 1; i >= 0; i-- {
+		stored, err := a.readStoredTrace(refs[i])
+		if err != nil {
+			return true
+		}
+		if !stored.Revision.IsDelta() {
+			break
+		}
+		deltas++
+		if deltas >= a.opts.DeltaLimit {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Archive) Activate(policy sample.Policy) (uint64, error) {
@@ -129,6 +173,10 @@ func (a *Archive) Seal(id string) (assemble.Revision, error) {
 	if err != nil {
 		return assemble.Revision{}, err
 	}
+	// A seal is a terminal full snapshot: its members are materialized and
+	// any delta chain fields from the previous revision are dropped.
+	next.BaseGeneration = 0
+	next.Added = nil
 	record.Traces = []StoredTrace{{Revision: next, Keep: stored.Keep}}
 	err = a.append(record, map[string]sampleDecision{id: ref.decision})
 	if err != nil && !errors.Is(err, ErrAlreadyCommitted) {

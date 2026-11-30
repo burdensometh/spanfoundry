@@ -69,17 +69,6 @@ func (a *Archive) readRecord(pos position) (Record, error) {
 	return record, nil
 }
 
-func (a *Archive) readTrace(ref traceRef) (StoredTrace, error) {
-	r, err := a.readRecord(ref.pos)
-	if err != nil {
-		return StoredTrace{}, err
-	}
-	if ref.ordinal >= len(r.Traces) || r.Generation != ref.generation {
-		return StoredTrace{}, errors.New("trace index no longer matches frame")
-	}
-	return r.Traces[ref.ordinal], nil
-}
-
 func (s Snapshot) Read(id string) (Trace, error) {
 	a := s.archive
 	a.mu.RLock()
