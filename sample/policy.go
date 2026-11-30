@@ -6,12 +6,18 @@ import (
 	"fmt"
 	"hash/fnv"
 	"slices"
+	"unicode/utf8"
 
 	"spanfoundry/assemble"
 )
 
 const BasisPoints = 10000
 const MaxRules = 128
+const MaxRationaleBytes = 512
+
+// UnknownRationale labels a decision whose explanation predates the
+// explanatory decision format, so its cause was never recorded.
+const UnknownRationale = "unknown"
 
 type Rule struct {
 	Name         string `json:"name"`
@@ -33,6 +39,20 @@ type Decision struct {
 	Keep          bool   `json:"keep"`
 	PolicyVersion uint64 `json:"policyVersion,omitempty"`
 	Rationale     string `json:"rationale"`
+}
+
+// Validate covers the persisted explanation. A decision without a policy
+// version is a migrated v1 decision: it preserves the original keep bit, has
+// no known policy version, and reports an explicit unknown rationale. The
+// built-in default policy also has version zero, but its rationale is recorded.
+func (d Decision) Validate() error {
+	if !utf8.ValidString(d.Rationale) || d.Rationale == "" || len(d.Rationale) > MaxRationaleBytes {
+		return errors.New("invalid decision rationale")
+	}
+	if d.PolicyVersion != 0 && d.Rationale == UnknownRationale {
+		return errors.New("versioned decision requires a recorded explanation")
+	}
+	return nil
 }
 
 func DefaultPolicy() Policy {
@@ -112,5 +132,5 @@ func Evaluate(policy Policy, graph *assemble.Graph) Decision {
 }
 
 func LegacyDecision(keep bool) Decision {
-	return Decision{Keep: keep, Rationale: "unknown"}
+	return Decision{Keep: keep, Rationale: UnknownRationale}
 }

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -99,7 +100,47 @@ func Open(dir string, opts Options) (*Archive, error) {
 		_ = a.release()
 		return nil, err
 	}
+	if !opts.ReadOnly && a.index.pending > 0 {
+		if err := a.migrateLegacyDecisions(); err != nil {
+			_ = a.release()
+			return nil, err
+		}
+	}
 	return a, nil
+}
+
+// migrateLegacyDecisions lifts every keep-only v1 decision still present in the
+// archive into the explanatory format with a single atomic frame. The frame is
+// self-contained: replaying it against the archive reconstructs exactly the
+// decisions a completed migration would, so a reopen after an interruption at
+// any stage converges on the same readable decisions and export eligibility.
+func (a *Archive) migrateLegacyDecisions() error {
+	migration := Migration{Format: DecisionFormat, Through: a.index.generation}
+	for id, refs := range a.index.traces {
+		for _, ref := range refs {
+			if !ref.legacy {
+				continue
+			}
+			migration.Decisions = append(migration.Decisions, MigrationEntry{
+				TraceID: id, Generation: ref.generation, Decision: ref.decision,
+			})
+		}
+	}
+	if len(migration.Decisions) == 0 {
+		return nil
+	}
+	slices.SortFunc(migration.Decisions, func(x, y MigrationEntry) int {
+		if byGeneration := cmp.Compare(x.Generation, y.Generation); byGeneration != 0 {
+			return byGeneration
+		}
+		return cmp.Compare(x.TraceID, y.TraceID)
+	})
+	record := a.newRecord(MigrationRecord)
+	record.Migration = &migration
+	if err := a.append(record, nil); err != nil && !errors.Is(err, ErrAlreadyCommitted) {
+		return err
+	}
+	return nil
 }
 
 func takeLock(dir string, readOnly bool) (*os.File, error) {

@@ -71,11 +71,12 @@ func TestV1RoundTripWithLateSpanAndHistoricalDecision(t *testing.T) {
 	before, _ = archive.Snapshot(first.Generation)
 	after, _ := archive.Snapshot(second.Generation)
 	old, err := before.Read(root.TraceID)
-	if err != nil || old.Keep || old.Decision.Rationale != "unknown" {
+	if err != nil || old.Keep || old.Decision.PolicyVersion != 1 || old.Decision.Rationale != "default-rate" {
 		t.Fatalf("old: %+v %v", old, err)
 	}
 	latest, err := after.Read(root.TraceID)
-	if err != nil || !latest.Keep || latest.Revision.State != assemble.Complete {
+	if err != nil || !latest.Keep || latest.Decision.PolicyVersion != 2 ||
+		latest.Decision.Rationale != "default-rate" || latest.Revision.State != assemble.Complete {
 		t.Fatalf("latest: %+v %v", latest, err)
 	}
 	versions, err := after.History(root.TraceID)
@@ -221,5 +222,40 @@ func TestConcurrentBatchesPublishDistinctGenerations(t *testing.T) {
 	s, err := a.Status()
 	if err != nil || s.Traces != 12 || s.Generation != 12 || s.Sources[0].Highest != 12 {
 		t.Fatalf("status %+v %v", s, err)
+	}
+}
+
+// TestRuleHitReasonSurvivesReopenPersisted writes a trace matched by a named
+// rule and confirms the keep bit, policy version and exact hit reason all read
+// back identically after the archive is closed and reopened.
+func TestRuleHitReasonSurvivesReopenPersisted(t *testing.T) {
+	dir := t.TempDir()
+	a, err := store.Open(dir, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := sample.Policy{Version: 7, EffectiveAt: 0,
+		Rules: []sample.Rule{{Name: "checkout-errors", Service: "checkout", RequireError: true, Keep: true}}}
+	if _, err := a.Activate(policy); err != nil {
+		t.Fatal(err)
+	}
+	failing := span("checkout", 5, 1, nil)
+	failing.Status = assemble.Error
+	if _, err := a.Accept(incoming(1, failing)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err = store.Open(dir, store.Options{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	view, _ := a.Snapshot(0)
+	trace, err := view.Read(failing.TraceID)
+	want := sample.Decision{Keep: true, PolicyVersion: 7, Rationale: "rule:checkout-errors"}
+	if err != nil || trace.Decision != want || trace.Keep != want.Keep {
+		t.Fatalf("decision: %+v, want %+v (%v)", trace.Decision, want, err)
 	}
 }

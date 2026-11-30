@@ -86,7 +86,7 @@ func (a *Archive) mergeBatch(r *Record) (intake.Receipt, map[string]sampleDecisi
 		}
 		decision := sample.Evaluate(policy, change.Graph)
 		decisions[id] = decision
-		r.Traces = append(r.Traces, StoredTrace{Revision: change.Revision, Keep: decision.Keep})
+		r.Traces = append(r.Traces, StoredTrace{Revision: change.Revision, Keep: decision.Keep, Decision: decision})
 	}
 	return receipt, decisions, nil
 }
@@ -129,7 +129,7 @@ func (a *Archive) Seal(id string) (assemble.Revision, error) {
 	if err != nil {
 		return assemble.Revision{}, err
 	}
-	record.Traces = []StoredTrace{{Revision: next, Keep: stored.Keep}}
+	record.Traces = []StoredTrace{{Revision: next, Keep: ref.decision.Keep, Decision: ref.decision}}
 	err = a.append(record, map[string]sampleDecision{id: ref.decision})
 	if err != nil && !errors.Is(err, ErrAlreadyCommitted) {
 		return assemble.Revision{}, err

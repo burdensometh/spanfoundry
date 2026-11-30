@@ -5,11 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+
+	"spanfoundry/assemble"
 )
 
+// Trace pairs a stored revision with the decision that governs export
+// eligibility at the snapshot's cut. The decision comes from the in-memory
+// index, which already reflects any applied migration, rather than from the
+// frame that originally carried the revision.
 type Trace struct {
-	StoredTrace
-	Decision sampleDecision `json:"decision"`
+	Revision assemble.Revision `json:"revision"`
+	Keep     bool              `json:"keep"`
+	Decision sampleDecision    `json:"decision"`
 }
 
 type Snapshot struct {
@@ -92,7 +99,10 @@ func (s Snapshot) Read(id string) (Trace, error) {
 		return Trace{}, ErrNotFound
 	}
 	stored, err := a.readTrace(ref)
-	return Trace{StoredTrace: stored, Decision: ref.decision}, err
+	if err != nil {
+		return Trace{}, err
+	}
+	return Trace{Revision: stored.Revision, Keep: ref.decision.Keep, Decision: ref.decision}, nil
 }
 
 func (s Snapshot) IDs(after string) ([]string, error) {
@@ -163,7 +173,10 @@ func (s Snapshot) readForScan(id string) (Trace, int64, error) {
 		return Trace{}, 0, ErrNotFound
 	}
 	trace, err := a.readTrace(ref)
-	return Trace{StoredTrace: trace, Decision: ref.decision}, ref.pos.Size, err
+	if err != nil {
+		return Trace{}, 0, err
+	}
+	return Trace{Revision: trace.Revision, Keep: ref.decision.Keep, Decision: ref.decision}, ref.pos.Size, nil
 }
 
 func (a *Archive) Record(generation uint64) (Record, RecordLocation, error) {

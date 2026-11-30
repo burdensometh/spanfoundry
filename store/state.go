@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -27,6 +28,10 @@ type traceRef struct {
 	pos        position
 	ordinal    int
 	decision   sample.Decision
+	// legacy marks a decision still expressed only as a v1 keep bit. Pending
+	// counts the legacy refs so a writable reopen knows whether migration is
+	// required.
+	legacy bool
 }
 
 type policyRef struct {
@@ -46,6 +51,8 @@ type state struct {
 	deliveries    []Delivery
 	deliveryKeys  map[deliveryKey]int
 	checkpoints   map[string]Delivery
+	// pending counts trace revisions still carrying a keep-only v1 decision.
+	pending int
 }
 
 func newState() state {
@@ -93,6 +100,17 @@ func (s *state) validate(r Record, replay bool) error {
 				return errors.New("delivery contains trace outside its kept view")
 			}
 		}
+	case MigrationRecord:
+		for _, entry := range r.Migration.Decisions {
+			refs := s.traces[entry.TraceID]
+			index, _ := slices.BinarySearchFunc(refs, entry.Generation, func(ref traceRef, target uint64) int {
+				return cmp.Compare(ref.generation, target)
+			})
+			if index >= len(refs) || refs[index].generation != entry.Generation ||
+				!refs[index].legacy || refs[index].decision.Keep != entry.Decision.Keep {
+				return errors.New("migration entry differs from a pending v1 decision")
+			}
+		}
 	}
 	for _, trace := range r.Traces {
 		rv := trace.Revision
@@ -117,13 +135,18 @@ func (s *state) apply(r Record, pos position, decisions map[string]sampleDecisio
 	s.records = append(s.records, pos)
 	for ordinal, stored := range r.Traces {
 		id := stored.Revision.TraceID
-		decision, ok := decisions[id]
-		if !ok {
-			decision = sample.LegacyDecision(stored.Keep)
+		decision := stored.resolvedDecision()
+		if evaluated, ok := decisions[id]; ok {
+			decision = evaluated
 		}
-		s.traces[id] = append(s.traces[id], traceRef{
+		ref := traceRef{
 			generation: r.Generation, pos: pos, ordinal: ordinal, decision: decision,
-		})
+			legacy: stored.Legacy(),
+		}
+		if ref.legacy {
+			s.pending++
+		}
+		s.traces[id] = append(s.traces[id], ref)
 	}
 	switch r.Kind {
 	case BatchRecord:
@@ -140,11 +163,34 @@ func (s *state) apply(r Record, pos position, decisions map[string]sampleDecisio
 		policy := r.Policy.Clone()
 		s.policies = append(s.policies, policyRef{policy: policy, generation: r.Generation})
 		_ = s.schedule.Add(policy) // The version and rule bounds were validated.
+	case MigrationRecord:
+		s.migrate(*r.Migration)
 	case DeliveryRecord:
 		page := cloneDelivery(*r.Delivery)
 		s.deliveryKeys[deliveryKey{target: page.Target, pageID: page.PageID}] = len(s.deliveries)
 		s.deliveries = append(s.deliveries, page)
 		s.checkpoints[page.Target] = page
+	}
+}
+
+// migrate replaces a still-legacy decision with its recorded explanation. The
+// revision and its generation do not move; only the explanation and its
+// legacy marker change, so every readable cut sees the same keep bit.
+func (s *state) migrate(m Migration) {
+	for _, entry := range m.Decisions {
+		refs := s.traces[entry.TraceID]
+		index, _ := slices.BinarySearchFunc(refs, entry.Generation, func(ref traceRef, target uint64) int {
+			return cmp.Compare(ref.generation, target)
+		})
+		if index >= len(refs) || refs[index].generation != entry.Generation || !refs[index].legacy {
+			continue
+		}
+		if refs[index].decision.Keep != entry.Decision.Keep {
+			continue
+		}
+		refs[index].decision = entry.Decision
+		refs[index].legacy = false
+		s.pending--
 	}
 }
 

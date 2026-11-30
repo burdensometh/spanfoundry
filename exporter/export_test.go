@@ -139,3 +139,37 @@ func TestExistingDropIsNotReevaluatedAfterPolicyChange(t *testing.T) {
 		t.Fatalf("page: %+v %v", page, err)
 	}
 }
+
+// TestSealPreservesExportEligibility confirms that a sealed, kept trace and its
+// recorded decision survive a reopen, and that export honours the same bits.
+func TestSealPreservesExportEligibility(t *testing.T) {
+	dir := t.TempDir()
+	a, err := store.Open(dir, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Activate(sample.Policy{Version: 1, DefaultRate: sample.BasisPoints}); err != nil {
+		t.Fatal(err)
+	}
+	writeTrace(t, a, 1)
+	if _, err := a.Seal(fmt.Sprintf("%032x", 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Activate(sample.Policy{Version: 2, DefaultRate: 0}); err != nil {
+		t.Fatal(err)
+	}
+	writeTrace(t, a, 2)
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err = store.Open(dir, store.Options{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	view, _ := a.Snapshot(0)
+	page, err := buildPage(context.Background(), view, Request{Target: "local", Limit: 2})
+	if err != nil || len(page.Traces) != 1 || page.Traces[0].ID != fmt.Sprintf("%032x", 1) {
+		t.Fatalf("sealed kept page: %+v %v", page, err)
+	}
+}
