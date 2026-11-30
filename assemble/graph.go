@@ -162,13 +162,33 @@ func (g *Graph) TraceID() string {
 	return g.traceID
 }
 
+// Len reports the number of member spans without allocating a traversal.
+func (g *Graph) Len() int {
+	return len(g.members)
+}
+
 func (g *Graph) Span(id string) (Span, bool) {
 	span, ok := g.members[id]
 	return span.Clone(), ok
 }
 
+// Peek returns a member span without copying it. Callers must not mutate the
+// returned value or any map it references; it exists for read-only passes such
+// as path and timing analysis that would otherwise allocate a clone per span.
+func (g *Graph) Peek(id string) (Span, bool) {
+	span, ok := g.members[id]
+	return span, ok
+}
+
 func (g *Graph) Children(id string) []string {
 	return slices.Clone(g.children[id])
+}
+
+// ChildList returns the present children of a span without copying. Callers
+// must treat the slice as read-only. It is aimed at hot read paths that only
+// iterate the children.
+func (g *Graph) ChildList(id string) []string {
+	return g.children[id]
 }
 
 func (g *Graph) Roots() []string {

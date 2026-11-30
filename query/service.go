@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 
 	"spanfoundry/assemble"
 	"spanfoundry/sample"
@@ -12,12 +13,76 @@ import (
 
 const MaxList = 1000
 
+// maxMemoTraces bounds how many traces keep a reusable selection. Each entry is
+// proportional to the trace size, so an unbounded cache would grow with every
+// distinct trace a collector ever serves. When the bound is reached the least
+// recently used trace is dropped; the next query for it simply recomputes from
+// scratch, which is always correct.
+const maxMemoTraces = 256
+
 type Service struct {
 	archive *store.Archive
+
+	// memo caches the critical-path selection for each trace's newest
+	// revision. A high-fan-out trace that receives a few late spans can seed
+	// the next computation from the previous selection: every unaffected
+	// branch still matches its recorded facts and is reused, so only the path
+	// the late span actually touches is recomputed.
+	//
+	// Seeding is safe regardless of the earlier revision because a mismatch in
+	// any recorded fact forces recomputation and a reused suffix can only be
+	// accepted when its own facts still hold. A pinned historical generation
+	// never consults this cache, so old-cut answers stay independent of newer
+	// revisions and of query order.
+	memoMu sync.Mutex
+	memo   map[string]memoEntry
+	clock  uint64
+}
+
+type memoEntry struct {
+	memo *PathMemo
+	used uint64
 }
 
 func New(archive *store.Archive) *Service {
-	return &Service{archive: archive}
+	return &Service{archive: archive, memo: make(map[string]memoEntry)}
+}
+
+// pathFor returns the critical path for graph when the request targets the
+// latest view generation. It seeds from the memo built for that trace,
+// recomputing only the suffixes a merge disturbed. A pinned historical
+// generation is computed from scratch, which keeps old-cut answers independent
+// of newer revisions and of the order in which they are queried.
+func (s *Service) pathFor(traceID string, latest bool, graph *assemble.Graph) Path {
+	if !latest {
+		path, _ := CriticalPathWith(graph, nil)
+		return path
+	}
+	s.memoMu.Lock()
+	entry := s.memo[traceID]
+	path, memo := CriticalPathWith(graph, entry.memo)
+	s.clock++
+	s.memo[traceID] = memoEntry{memo: memo, used: s.clock}
+	if len(s.memo) > maxMemoTraces {
+		s.evictOldest()
+	}
+	s.memoMu.Unlock()
+	return path
+}
+
+// evictOldest drops the least recently used trace so the cache stays bounded.
+// Callers must hold memoMu.
+func (s *Service) evictOldest() {
+	oldestID := ""
+	var oldest uint64
+	for id, entry := range s.memo {
+		if oldestID == "" || entry.used < oldest {
+			oldestID, oldest = id, entry.used
+		}
+	}
+	if oldestID != "" {
+		delete(s.memo, oldestID)
+	}
 }
 
 type TraceView struct {
@@ -45,6 +110,10 @@ func (s *Service) Trace(request TraceRequest) (TraceView, error) {
 		(request.AncestrySpan != "" && !assemble.ValidID(request.AncestrySpan, 8)) {
 		return TraceView{}, ErrInvalid
 	}
+	newest, err := s.archive.Generation()
+	if err != nil {
+		return TraceView{}, err
+	}
 	snapshot, err := s.archive.Snapshot(request.Generation)
 	if err != nil {
 		return TraceView{}, err
@@ -57,10 +126,16 @@ func (s *Service) Trace(request TraceRequest) (TraceView, error) {
 	if err != nil {
 		return TraceView{}, err
 	}
+	// Only a request that resolves to the archive's newest cut may consult
+	// the mutable memo. An explicit pin of an older generation is treated as
+	// historical even when no later data touches this trace, so its answer
+	// cannot depend on newer revisions or on the order queries arrived in.
+	latest := request.Generation == 0 || request.Generation == newest
 	result := TraceView{
 		TraceID: request.ID, Revision: trace.Revision.Generation, Generation: snapshot.Generation,
 		State: trace.Revision.State, Decision: trace.Decision, Summary: graph.Summary(),
-		Projection: Project(trace.Revision, graph, request.Service), Path: Critical(graph),
+		Projection: Project(trace.Revision, graph, request.Service),
+		Path:       s.pathFor(request.ID, latest, graph),
 	}
 	if request.AncestrySpan != "" {
 		ancestors, err := Ancestors(graph, request.AncestrySpan)

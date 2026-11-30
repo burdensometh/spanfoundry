@@ -90,3 +90,37 @@ func BenchmarkLongHistoryWindow(b *testing.B) {
 	}
 	b.ReportMetric(float64(read)/float64(b.N), "frames/op")
 }
+
+// BenchmarkIncrementalLateLeaf measures the warm path after a single leaf
+// arrival on an already-queried 4096-span high-fan-out trace. It reports the
+// recomputed node count so the reviewable processing budget is visible
+// alongside the latency.
+func BenchmarkIncrementalLateLeaf(b *testing.B) {
+	root := querySpan(1, "main", 0, 200000, nil)
+	spans := []assemble.Span{root}
+	for i := 2; i <= 4096; i++ {
+		start := int64(i) * 20
+		spans = append(spans, querySpan(i, "main", start, start+40, &root.ID))
+	}
+	base, err := assemble.Build(assemble.Revision{TraceID: root.TraceID, Members: spans})
+	if err != nil {
+		b.Fatal(err)
+	}
+	_, seed := CriticalPathWith(base, nil)
+
+	leaf := querySpan(9999, "main", 0, 200000, &root.ID)
+	grown := append(append([]assemble.Span{}, spans...), leaf)
+	next, err := assemble.Build(assemble.Revision{TraceID: root.TraceID, Members: grown})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	recomputed := 0
+	for i := 0; i < b.N; i++ {
+		got, _ := CriticalPathWith(next, seed)
+		recomputed += got.Visited
+	}
+	b.ReportMetric(float64(recomputed)/float64(b.N), "recomputed/op")
+	b.ReportMetric(float64(len(grown)), "spans/op")
+}

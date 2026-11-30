@@ -28,6 +28,17 @@ type RecordLocation struct {
 	Size   int64  `json:"bytes"`
 }
 
+// Generation returns the newest committed generation, or zero for an empty
+// archive. It is the cut Snapshot resolves when called with generation zero.
+func (a *Archive) Generation() (uint64, error) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.closed {
+		return 0, ErrClosed
+	}
+	return a.index.generation, nil
+}
+
 func (a *Archive) Snapshot(generation uint64) (Snapshot, error) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
