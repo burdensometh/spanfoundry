@@ -36,6 +36,17 @@ type Result struct {
 	Ack              *Acknowledgment `json:"ack,omitempty"`
 	CommitGeneration uint64          `json:"commitGeneration,omitempty"`
 	AlreadyConfirmed bool            `json:"alreadyConfirmed,omitempty"`
+	// TaskID names the durable task this page belongs to. It is omitted for
+	// ad-hoc deliveries that a caller drives itself with explicit cursors.
+	TaskID string `json:"taskId,omitempty"`
+	// Resumed reports that this call continued a task replayed from the
+	// archive rather than starting a fresh one.
+	Resumed bool `json:"resumed,omitempty"`
+	// Backfilled reports that the destination had already accepted the page
+	// durably and its verifiable receipt was recorded on a restart.
+	Backfilled bool `json:"backfilled,omitempty"`
+	// Complete reports that the task has no further pages.
+	Complete bool `json:"complete,omitempty"`
 }
 
 type Sender struct {
@@ -74,19 +85,17 @@ func (s *Sender) Deliver(ctx context.Context, request Request) (Result, error) {
 	if err := request.Validate(); err != nil {
 		return Result{}, err
 	}
-	target, ok := s.targets[request.Target]
-	if !ok {
+	if _, ok := s.targets[request.Target]; !ok {
 		return Result{}, ErrTarget
 	}
-	snapshot, err := s.archive.Snapshot(request.Generation)
+	if request.TaskID != "" {
+		return s.deliverTask(ctx, request)
+	}
+	page, err := s.pageFor(ctx, request, request.Generation, request.After)
 	if err != nil {
 		return Result{}, err
 	}
-	page, err := buildPage(ctx, snapshot, request)
-	if err != nil {
-		return Result{}, err
-	}
-	result := Result{Page: page}
+	result := Result{Page: page, Complete: !page.More}
 	if len(page.Traces) == 0 {
 		return result, nil
 	}
@@ -97,22 +106,38 @@ func (s *Sender) Deliver(ctx context.Context, request Request) (Result, error) {
 		result.AlreadyConfirmed = true
 		return result, nil
 	}
-
-	ack, err := s.send(ctx, target, page)
+	ack, err := s.send(ctx, s.targets[request.Target], page)
 	if err != nil {
 		return Result{}, err
 	}
+	position, err := s.confirm(page, ack)
+	result.Ack = &ack
+	result.CommitGeneration = position
+	return result, err
+}
+
+// pageFor builds the next page at the fixed view generation. Generation zero
+// means the current cut, and is resolved once per delivery so the cursor and
+// the page contents refer to the same view.
+func (s *Sender) pageFor(ctx context.Context, request Request, generation uint64, after string) (Page, error) {
+	snapshot, err := s.archive.Snapshot(generation)
+	if err != nil {
+		return Page{}, err
+	}
+	cut := request
+	cut.After = after
+	return buildPage(ctx, snapshot, cut)
+}
+
+func (s *Sender) confirm(page Page, ack Acknowledgment) (uint64, error) {
 	ids := make([]string, 0, len(page.Traces))
 	for _, trace := range page.Traces {
 		ids = append(ids, trace.ID)
 	}
-	position, err := s.archive.Confirm(store.Delivery{
+	return s.archive.Confirm(store.Delivery{
 		Target: page.Target, PageID: ack.PageID, Receipt: ack.Receipt,
 		After: page.After, Next: page.Next, Generation: page.Generation, TraceIDs: ids,
 	})
-	result.Ack = &ack
-	result.CommitGeneration = position
-	return result, err
 }
 
 func (s *Sender) send(ctx context.Context, target string, page Page) (Acknowledgment, error) {

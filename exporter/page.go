@@ -23,6 +23,7 @@ var ErrInvalid = errors.New("invalid export request")
 var ErrPayloadTooLarge = errors.New("export payload exceeds receiver limit")
 
 type Request struct {
+	TaskID     string       `json:"taskId,omitempty"`
 	Target     string       `json:"target"`
 	Generation uint64       `json:"generation,omitempty"`
 	After      string       `json:"after,omitempty"`
@@ -51,6 +52,7 @@ type Page struct {
 
 func (r Request) Validate() error {
 	if !assemble.ValidLabel(r.Target) || r.Limit < 1 || r.Limit > MaxPageSize ||
+		(r.TaskID != "" && !assemble.ValidLabel(r.TaskID)) ||
 		(r.Service != "" && !assemble.ValidLabel(r.Service)) ||
 		(r.After != "" && !assemble.ValidID(r.After, 16)) {
 		return ErrInvalid

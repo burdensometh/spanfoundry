@@ -35,6 +35,7 @@ type auditState struct {
 	sources   map[string]intake.SourceProgress
 	decisions map[string]bool
 	ledger    deliveryAudit
+	tasks     map[string]ExportTask
 }
 
 func (a *Archive) Verify(through uint64) (Audit, error) {
@@ -58,6 +59,7 @@ func (a *Archive) Verify(through uint64) (Audit, error) {
 		sources:   make(map[string]intake.SourceProgress),
 		decisions: make(map[string]bool),
 		ledger:    newDeliveryAudit(),
+		tasks:     make(map[string]ExportTask),
 	}
 	for generation := uint64(1); generation <= through; generation++ {
 		pos := a.index.records[generation-1]
@@ -99,6 +101,17 @@ func (a *Archive) Verify(through uint64) (Audit, error) {
 	if err := verify.ledger.check(a.index, through == a.index.generation); err != nil {
 		return Audit{}, err
 	}
+	if through == a.index.generation {
+		for id, task := range verify.tasks {
+			indexed, ok := a.index.tasks[id]
+			if !ok || !sameExportTask(indexed, task) {
+				return Audit{}, fmt.Errorf("export task %s differs from archive", id)
+			}
+		}
+		if len(a.index.tasks) != len(verify.tasks) {
+			return Audit{}, errors.New("export task count differs from archive")
+		}
+	}
 	for target := range verify.ledger.watermarks {
 		report.CheckpointTargets = append(report.CheckpointTargets, target)
 	}
@@ -131,6 +144,13 @@ func (a *auditState) observe(r Record) error {
 		if err := a.ledger.observe(*r.Delivery); err != nil {
 			return err
 		}
+	}
+	if r.Export != nil {
+		previous, seen := a.tasks[r.Export.ID]
+		if err := validateExportTransition(previous, seen, *r.Export); err != nil {
+			return err
+		}
+		a.tasks[r.Export.ID] = r.Export.Clone()
 	}
 	for _, trace := range r.Traces {
 		a.decisions[trace.Revision.TraceID] = trace.Keep

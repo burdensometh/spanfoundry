@@ -223,3 +223,118 @@ func TestConcurrentBatchesPublishDistinctGenerations(t *testing.T) {
 		t.Fatalf("status %+v %v", s, err)
 	}
 }
+
+func TestExportTaskSurvivesReopenAndRejectsRewrites(t *testing.T) {
+	dir := t.TempDir()
+	a, err := store.Open(dir, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := a.Accept(incoming(1, span("edge", 1, 1, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := int64(5)
+	task := store.ExportTask{
+		ID: "run", Target: "local", Generation: receipt.Generation, Limit: 2,
+		Window: store.ExportWindow{From: &from},
+	}
+	if _, err := a.SaveExportTask(task); err != nil {
+		t.Fatal(err)
+	}
+	// A conflicting target or a backward cursor is refused and not committed.
+	rewritten := task
+	rewritten.Target = "elsewhere"
+	if _, err := a.SaveExportTask(rewritten); !errors.Is(err, store.ErrExportConflict) {
+		t.Fatalf("target rewrite: %v", err)
+	}
+	backward := task
+	backward.Cursor = "00000000000000000000000000000001"
+	if _, err := a.SaveExportTask(backward); !errors.Is(err, store.ErrExportConflict) {
+		t.Fatalf("cursor: %v", err)
+	} else {
+		t.Logf("got %v", err)
+	}
+	// An in-flight page, then a confirmation that advances past it.
+	pending := task
+	pending.Pending = &store.ExportPending{
+		PageID:   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Next:     "00000000000000000000000000000009",
+		TraceIDs: []string{"00000000000000000000000000000009"},
+	}
+	if _, err := a.SaveExportTask(pending); err != nil {
+		t.Fatal(err)
+	}
+	advanced := pending
+	advanced.Cursor = pending.Pending.Next
+	advanced.Pages = 1
+	advanced.Pending = nil
+	if _, err := a.SaveExportTask(advanced); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err = store.Open(dir, store.Options{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	stored, ok, err := a.ExportTask("run")
+	if err != nil || !ok || stored.Cursor != advanced.Cursor || stored.Pages != 1 ||
+		stored.Pending != nil || !stored.Window.Equal(task.Window) {
+		t.Fatalf("stored task: %+v %v %v", stored, ok, err)
+	}
+	if _, err := a.SaveExportTask(advanced); !errors.Is(err, store.ErrReadOnly) {
+		t.Fatalf("read-only save: %v", err)
+	}
+	report, err := a.Verify(0)
+	if err != nil || report.Records[store.ExportRecord] != 3 {
+		t.Fatalf("audit: %+v %v", report, err)
+	}
+}
+
+func TestVerifyDetectsExportTaskDrift(t *testing.T) {
+	a, err := store.Open(t.TempDir(), store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	receipt, err := a.Accept(incoming(1, span("edge", 1, 1, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := store.ExportTask{ID: "job", Target: "local", Generation: receipt.Generation, Limit: 1}
+	if _, err := a.SaveExportTask(task); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Verify(0); err != nil {
+		t.Fatalf("healthy audit: %v", err)
+	}
+	// The in-flight marker and cursor advance in one step, then the audit must
+	// still agree with the index.
+	pending := task
+	pending.Pending = &store.ExportPending{
+		PageID:   "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		Next:     "00000000000000000000000000000007",
+		TraceIDs: []string{"00000000000000000000000000000007"},
+	}
+	if _, err := a.SaveExportTask(pending); err != nil {
+		t.Fatal(err)
+	}
+	done := pending
+	done.Cursor = pending.Pending.Next
+	done.Pages = 1
+	done.Pending = nil
+	done.Complete = true
+	if _, err := a.SaveExportTask(done); err != nil {
+		t.Fatal(err)
+	}
+	report, err := a.Verify(0)
+	if err != nil {
+		t.Fatalf("audit after progress: %v", err)
+	}
+	if report.Records[store.ExportRecord] != 3 {
+		t.Fatalf("export record count: %+v", report.Records)
+	}
+}

@@ -46,6 +46,7 @@ type state struct {
 	deliveries    []Delivery
 	deliveryKeys  map[deliveryKey]int
 	checkpoints   map[string]Delivery
+	tasks         map[string]ExportTask
 }
 
 func newState() state {
@@ -56,6 +57,7 @@ func newState() state {
 		sourceRecords: make(map[string][]sourceRef),
 		deliveryKeys:  make(map[deliveryKey]int),
 		checkpoints:   make(map[string]Delivery),
+		tasks:         make(map[string]ExportTask),
 	}
 }
 
@@ -81,6 +83,10 @@ func (s *state) validate(r Record, replay bool) error {
 			if ref.policy.Version == r.Policy.Version {
 				return sample.ErrPolicyVersion
 			}
+		}
+	case ExportRecord:
+		if err := s.validateExportTask(*r.Export); err != nil {
+			return err
 		}
 	case DeliveryRecord:
 		key := deliveryKey{target: r.Delivery.Target, pageID: r.Delivery.PageID}
@@ -140,6 +146,8 @@ func (s *state) apply(r Record, pos position, decisions map[string]sampleDecisio
 		policy := r.Policy.Clone()
 		s.policies = append(s.policies, policyRef{policy: policy, generation: r.Generation})
 		_ = s.schedule.Add(policy) // The version and rule bounds were validated.
+	case ExportRecord:
+		s.applyExportTask(*r.Export)
 	case DeliveryRecord:
 		page := cloneDelivery(*r.Delivery)
 		s.deliveryKeys[deliveryKey{target: page.Target, pageID: page.PageID}] = len(s.deliveries)

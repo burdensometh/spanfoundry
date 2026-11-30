@@ -29,7 +29,17 @@ type Receiver struct {
 type Received struct {
 	Page Page           `json:"page"`
 	Ack  Acknowledgment `json:"ack"`
+	// Status may be set to StatusAbsent on a readback whose page the receiver
+	// has explicitly not applied (for example, one it was never handed).
+	Status Status `json:"status,omitempty"`
 }
+
+// StatusAbsent is the explicit readback marker for an unapplied page. The
+// sender treats only this marker, and not a missing or malformed body, as
+// permission to resend an in-flight page.
+type Status string
+
+const StatusAbsent Status = "absent"
 
 func OpenReceiver(dir string) (*Receiver, error) {
 	if dir == "" {

@@ -16,7 +16,12 @@ const (
 	PolicyRecord   Kind = "policy"
 	SealRecord     Kind = "seal"
 	DeliveryRecord Kind = "delivery"
+	ExportRecord   Kind = "export"
 )
+
+// MaxExportPage bounds the number of traces a durable export task may place
+// in one page. It matches the exporter's receiver-facing limit.
+const MaxExportPage = 128
 
 type StoredTrace struct {
 	Revision assemble.Revision `json:"revision"`
@@ -61,6 +66,7 @@ type Record struct {
 	Traces      []StoredTrace  `json:"traces,omitempty"`
 	Policy      *sample.Policy `json:"policy,omitempty"`
 	Delivery    *Delivery      `json:"delivery,omitempty"`
+	Export      *ExportTask    `json:"export,omitempty"`
 }
 
 func (r Record) validate(previous uint64) error {
@@ -69,7 +75,7 @@ func (r Record) validate(previous uint64) error {
 	}
 	switch r.Kind {
 	case BatchRecord:
-		if r.Batch == nil || r.Policy != nil || r.Delivery != nil {
+		if r.Batch == nil || r.Policy != nil || r.Delivery != nil || r.Export != nil {
 			return errors.New("invalid v1 batch shape")
 		}
 		// Replay trusts v1's framing plus span invariants. The network
@@ -84,7 +90,7 @@ func (r Record) validate(previous uint64) error {
 			}
 		}
 	case PolicyRecord:
-		if r.Policy == nil || r.Batch != nil || r.Delivery != nil || len(r.Traces) != 0 {
+		if r.Policy == nil || r.Batch != nil || r.Delivery != nil || r.Export != nil || len(r.Traces) != 0 {
 			return errors.New("invalid v1 policy shape")
 		}
 		if err := r.Policy.Validate(); err != nil {
@@ -92,15 +98,23 @@ func (r Record) validate(previous uint64) error {
 		}
 	case SealRecord:
 		if len(r.Traces) != 1 || r.Traces[0].Revision.State != assemble.Sealed ||
-			r.Batch != nil || r.Policy != nil || r.Delivery != nil {
+			r.Batch != nil || r.Policy != nil || r.Delivery != nil || r.Export != nil {
 			return errors.New("invalid v1 seal shape")
 		}
 	case DeliveryRecord:
-		if r.Delivery == nil || r.Batch != nil || r.Policy != nil || len(r.Traces) != 0 ||
+		if r.Delivery == nil || r.Batch != nil || r.Policy != nil || r.Export != nil || len(r.Traces) != 0 ||
 			r.Delivery.Generation > previous {
 			return errors.New("invalid v1 delivery shape")
 		}
 		if err := r.Delivery.Validate(); err != nil {
+			return err
+		}
+	case ExportRecord:
+		if r.Export == nil || r.Batch != nil || r.Policy != nil || r.Delivery != nil || len(r.Traces) != 0 ||
+			r.Export.Generation > previous {
+			return errors.New("invalid v1 export shape")
+		}
+		if err := r.Export.Validate(); err != nil {
 			return err
 		}
 	default:
