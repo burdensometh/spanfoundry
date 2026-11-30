@@ -7,6 +7,7 @@ import (
 
 	"spanfoundry/assemble"
 	"spanfoundry/exporter"
+	"spanfoundry/query"
 	"spanfoundry/sample"
 	"spanfoundry/store"
 )
@@ -139,6 +140,61 @@ func (a *API) checkpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	send(w, http.StatusOK, checkpoint)
+}
+
+type watermarkResponse struct {
+	Target    string           `json:"target"`
+	Installed bool             `json:"installed"`
+	Watermark *store.Watermark `json:"watermark,omitempty"`
+}
+
+func (a *API) watermark(w http.ResponseWriter, r *http.Request) {
+	target := r.PathValue("target")
+	if !assemble.ValidLabel(target) {
+		bad(w, errors.New("invalid delivery target"))
+		return
+	}
+	watermark, ok, err := a.archive.Watermark(target)
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	response := watermarkResponse{Target: target, Installed: ok}
+	if ok {
+		response.Watermark = &watermark
+	}
+	send(w, http.StatusOK, response)
+}
+
+func (a *API) switchWatermark(w http.ResponseWriter, r *http.Request) {
+	var request struct {
+		Target     string       `json:"target"`
+		Generation uint64       `json:"generation,omitempty"`
+		After      string       `json:"after,omitempty"`
+		Service    string       `json:"service,omitempty"`
+		Window     query.Window `json:"window"`
+	}
+	if err := decode(w, r, &request); err != nil {
+		bad(w, err)
+		return
+	}
+	result, err := a.sender.Switch(exporter.SwitchRequest{
+		Target: request.Target, Generation: request.Generation, After: request.After,
+		Service: request.Service, Window: request.Window,
+	})
+	if errors.Is(err, store.ErrWatermarkMismatch) || errors.Is(err, store.ErrWatermarkConflict) {
+		a.fail(w, r, err)
+		return
+	}
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	status := http.StatusCreated
+	if !result.Switched {
+		status = http.StatusOK
+	}
+	send(w, status, result)
 }
 
 type archiveResponse struct {

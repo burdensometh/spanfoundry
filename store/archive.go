@@ -94,7 +94,8 @@ func Open(dir string, opts Options) (*Archive, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &Archive{dir: dir, lock: lock, opts: opts, index: newState()}
+	a := &Archive{dir: dir, lock: lock, opts: opts}
+	a.index = newState(a)
 	if err := a.load(); err != nil {
 		_ = a.release()
 		return nil, err

@@ -29,12 +29,14 @@ type Audit struct {
 	Dropped           int                     `json:"dropped"`
 	Sources           []intake.SourceProgress `json:"sources"`
 	CheckpointTargets []string                `json:"checkpointTargets"`
+	WatermarkTargets  []string                `json:"watermarkTargets"`
 }
 
 type auditState struct {
-	sources   map[string]intake.SourceProgress
-	decisions map[string]bool
-	ledger    deliveryAudit
+	sources    map[string]intake.SourceProgress
+	decisions  map[string]bool
+	ledger     deliveryAudit
+	watermarks map[string]Watermark
 }
 
 func (a *Archive) Verify(through uint64) (Audit, error) {
@@ -55,9 +57,10 @@ func (a *Archive) Verify(through uint64) (Audit, error) {
 		CheckpointTargets: make([]string, 0),
 	}
 	verify := auditState{
-		sources:   make(map[string]intake.SourceProgress),
-		decisions: make(map[string]bool),
-		ledger:    newDeliveryAudit(),
+		sources:    make(map[string]intake.SourceProgress),
+		decisions:  make(map[string]bool),
+		ledger:     newDeliveryAudit(),
+		watermarks: make(map[string]Watermark),
 	}
 	for generation := uint64(1); generation <= through; generation++ {
 		pos := a.index.records[generation-1]
@@ -71,7 +74,7 @@ func (a *Archive) Verify(through uint64) (Audit, error) {
 		if err := a.checkRevisionIndex(r, pos); err != nil {
 			return Audit{}, err
 		}
-		if err := verify.observe(r); err != nil {
+		if err := verify.observe(r, a); err != nil {
 			return Audit{}, err
 		}
 		report.add(r, pos)
@@ -79,6 +82,11 @@ func (a *Archive) Verify(through uint64) (Audit, error) {
 			break
 		}
 	}
+	report.WatermarkTargets = make([]string, 0, len(verify.watermarks))
+	for target := range verify.watermarks {
+		report.WatermarkTargets = append(report.WatermarkTargets, target)
+	}
+	slices.Sort(report.WatermarkTargets)
 	for id, observed := range verify.decisions {
 		ref, ok := at(a.index.traces[id], through)
 		if !ok || ref.decision.Keep != observed {
@@ -119,7 +127,7 @@ func (a *Archive) checkRevisionIndex(r Record, pos position) error {
 	return nil
 }
 
-func (a *auditState) observe(r Record) error {
+func (a *auditState) observe(r Record, archive *Archive) error {
 	if r.Batch != nil {
 		progress := a.sources[r.Batch.Source]
 		progress.Source = r.Batch.Source
@@ -131,6 +139,12 @@ func (a *auditState) observe(r Record) error {
 		if err := a.ledger.observe(*r.Delivery); err != nil {
 			return err
 		}
+	}
+	if r.Watermark != nil {
+		if err := a.ledger.observeWatermark(r, archive); err != nil {
+			return err
+		}
+		a.watermarks[r.Watermark.Target] = r.Watermark.Clone()
 	}
 	for _, trace := range r.Traces {
 		a.decisions[trace.Revision.TraceID] = trace.Keep

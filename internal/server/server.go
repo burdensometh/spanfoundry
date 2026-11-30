@@ -40,6 +40,8 @@ func New(archive *store.Archive, sender *exporter.Sender, logger *slog.Logger) h
 	routes.HandleFunc("POST /v1/export", api.export)
 	routes.HandleFunc("GET /v1/deliveries", api.deliveries)
 	routes.HandleFunc("GET /v1/deliveries/{target}/checkpoint", api.checkpoint)
+	routes.HandleFunc("GET /v1/deliveries/{target}/watermark", api.watermark)
+	routes.HandleFunc("POST /v1/deliveries/{target}/watermark", api.switchWatermark)
 	routes.HandleFunc("GET /v1/deliveries/{target}/reconcile", api.reconcile)
 	routes.HandleFunc("GET /v1/archive/{generation}", api.record)
 	return routes
@@ -84,8 +86,11 @@ func classify(err error) (int, string, string) {
 		return http.StatusNotFound, "not_found", err.Error()
 	case errors.Is(err, assemble.ErrConflict), errors.Is(err, assemble.ErrSealed),
 		errors.Is(err, store.ErrSourceConflict), errors.Is(err, sample.ErrPolicyVersion),
-		errors.Is(err, store.ErrDeliveryConflict):
+		errors.Is(err, store.ErrDeliveryConflict), errors.Is(err, store.ErrWatermarkConflict),
+		errors.Is(err, store.ErrWatermarkGap), errors.Is(err, store.ErrWatermarkRequired):
 		return http.StatusConflict, "conflict", err.Error()
+	case errors.Is(err, store.ErrWatermarkMismatch):
+		return http.StatusConflict, "watermark_mismatch", err.Error()
 	case errors.Is(err, assemble.ErrInvalidGraph):
 		return http.StatusUnprocessableEntity, "invalid_graph", err.Error()
 	case errors.Is(err, exporter.ErrPayloadTooLarge):

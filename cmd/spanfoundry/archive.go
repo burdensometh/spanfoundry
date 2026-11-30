@@ -15,11 +15,12 @@ type auditOptions struct {
 	generation uint64
 	through    uint64
 	trace      string
+	target     string
 }
 
 func (out output) archive(args []string) error {
 	if len(args) == 0 {
-		return errors.New("archive <status|record|verify|trace> -data DIR")
+		return errors.New("archive <status|record|verify|trace|watermark> -data DIR")
 	}
 	flags := flag.NewFlagSet("archive "+args[0], flag.ContinueOnError)
 	flags.SetOutput(out.stderr)
@@ -34,6 +35,8 @@ func (out output) archive(args []string) error {
 	case "trace":
 		flags.Uint64Var(&opts.generation, "generation", 0, "view generation, latest if omitted")
 		flags.StringVar(&opts.trace, "trace", "", "trace identifier")
+	case "watermark":
+		flags.StringVar(&opts.target, "target", "", "delivery target name")
 	default:
 		return fmt.Errorf("unknown archive action %q", args[0])
 	}
@@ -86,6 +89,15 @@ func (out output) printArchive(archive *store.Archive, action string, opts audit
 			return err
 		}
 		return encoder.Encode(trace)
+	case "watermark":
+		watermark, installed, err := archive.Watermark(opts.target)
+		if err != nil {
+			return err
+		}
+		if !installed {
+			return fmt.Errorf("target %q has no segment watermark", opts.target)
+		}
+		return encoder.Encode(watermark)
 	default:
 		return fmt.Errorf("unknown archive action %q", action)
 	}

@@ -12,10 +12,11 @@ import (
 type Kind string
 
 const (
-	BatchRecord    Kind = "batch"
-	PolicyRecord   Kind = "policy"
-	SealRecord     Kind = "seal"
-	DeliveryRecord Kind = "delivery"
+	BatchRecord     Kind = "batch"
+	PolicyRecord    Kind = "policy"
+	SealRecord      Kind = "seal"
+	DeliveryRecord  Kind = "delivery"
+	WatermarkRecord Kind = "watermark"
 )
 
 type StoredTrace struct {
@@ -61,6 +62,7 @@ type Record struct {
 	Traces      []StoredTrace  `json:"traces,omitempty"`
 	Policy      *sample.Policy `json:"policy,omitempty"`
 	Delivery    *Delivery      `json:"delivery,omitempty"`
+	Watermark   *Watermark     `json:"watermark,omitempty"`
 }
 
 func (r Record) validate(previous uint64) error {
@@ -69,7 +71,7 @@ func (r Record) validate(previous uint64) error {
 	}
 	switch r.Kind {
 	case BatchRecord:
-		if r.Batch == nil || r.Policy != nil || r.Delivery != nil {
+		if r.Batch == nil || r.Policy != nil || r.Delivery != nil || r.Watermark != nil {
 			return errors.New("invalid v1 batch shape")
 		}
 		// Replay trusts v1's framing plus span invariants. The network
@@ -84,7 +86,7 @@ func (r Record) validate(previous uint64) error {
 			}
 		}
 	case PolicyRecord:
-		if r.Policy == nil || r.Batch != nil || r.Delivery != nil || len(r.Traces) != 0 {
+		if r.Policy == nil || r.Batch != nil || r.Delivery != nil || r.Watermark != nil || len(r.Traces) != 0 {
 			return errors.New("invalid v1 policy shape")
 		}
 		if err := r.Policy.Validate(); err != nil {
@@ -92,7 +94,7 @@ func (r Record) validate(previous uint64) error {
 		}
 	case SealRecord:
 		if len(r.Traces) != 1 || r.Traces[0].Revision.State != assemble.Sealed ||
-			r.Batch != nil || r.Policy != nil || r.Delivery != nil {
+			r.Batch != nil || r.Policy != nil || r.Delivery != nil || r.Watermark != nil {
 			return errors.New("invalid v1 seal shape")
 		}
 	case DeliveryRecord:
@@ -101,6 +103,14 @@ func (r Record) validate(previous uint64) error {
 			return errors.New("invalid v1 delivery shape")
 		}
 		if err := r.Delivery.Validate(); err != nil {
+			return err
+		}
+	case WatermarkRecord:
+		if r.Watermark == nil || r.Batch != nil || r.Policy != nil || r.Delivery != nil || len(r.Traces) != 0 ||
+			r.Watermark.Generation > previous {
+			return errors.New("invalid v1 watermark shape")
+		}
+		if err := r.Watermark.Validate(); err != nil {
 			return err
 		}
 	default:

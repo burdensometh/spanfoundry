@@ -46,16 +46,48 @@ type state struct {
 	deliveries    []Delivery
 	deliveryKeys  map[deliveryKey]int
 	checkpoints   map[string]Delivery
+	watermarks    map[string]Watermark
+	archive       *Archive
 }
 
-func newState() state {
+// segmentOf reports the physical segment that holds a trace's revision visible
+// at generation.
+func (s *state) segmentOf(id string, generation uint64) (int, bool) {
+	ref, ok := at(s.traces[id], generation)
+	if !ok {
+		return 0, false
+	}
+	return ref.pos.Segment + 1, true
+}
+
+// segmentAt is segmentOf for audit walks that already hold the archive lock.
+func (a *Archive) segmentAt(id string, generation uint64) (int, bool) {
+	return a.index.segmentOf(id, generation)
+}
+
+// legacyDeliveries returns a target's confirmed pages in commit order. A
+// switch is only installed once, so before it exists every confirmed page for
+// the target is part of the v1 prefix.
+func (s *state) legacyDeliveries(target string) []Delivery {
+	result := make([]Delivery, 0)
+	for _, page := range s.deliveries {
+		if page.Target == target {
+			result = append(result, page)
+		}
+	}
+	return result
+}
+
+func newState(archive *Archive) state {
 	return state{
+		archive:       archive,
 		traces:        make(map[string][]traceRef),
 		sources:       make(map[string]intake.SourceProgress),
 		sourceHashes:  make(map[sourceKey]string),
 		sourceRecords: make(map[string][]sourceRef),
 		deliveryKeys:  make(map[deliveryKey]int),
 		checkpoints:   make(map[string]Delivery),
+		watermarks:    make(map[string]Watermark),
 	}
 }
 
@@ -92,6 +124,40 @@ func (s *state) validate(r Record, replay bool) error {
 			if !ok || !trace.decision.Keep {
 				return errors.New("delivery contains trace outside its kept view")
 			}
+		}
+		if _, switched := s.watermarks[r.Delivery.Target]; switched {
+			if r.Watermark == nil {
+				return fmt.Errorf("%w: %s", ErrWatermarkRequired, r.Delivery.Target)
+			}
+			current := s.watermarks[r.Delivery.Target]
+			if err := s.archive.advanceContinuity(current, *r.Delivery); err != nil {
+				return err
+			}
+			next, err := current.Advance(func(id string) (int, bool) {
+				return s.segmentOf(id, r.Delivery.Generation)
+			}, *r.Delivery)
+			if err != nil {
+				return err
+			}
+			if !sameWatermark(next, *r.Watermark) {
+				return fmt.Errorf("%w: delivery watermark differs from its page", ErrWatermarkMismatch)
+			}
+		} else if r.Watermark != nil {
+			return errors.New("watermark advance without an installed switch")
+		}
+	case WatermarkRecord:
+		if _, exists := s.watermarks[r.Watermark.Target]; exists {
+			return ErrWatermarkConflict
+		}
+		legacy := s.legacyDeliveries(r.Watermark.Target)
+		checkpoint, ok := s.checkpoints[r.Watermark.Target]
+		if !ok {
+			return fmt.Errorf("%w: target has no v1 checkpoint", ErrWatermarkMismatch)
+		}
+		if _, err := s.archive.buildSwitch(*r.Watermark, legacy, checkpoint, func(id string, generation uint64) (int, bool) {
+			return s.segmentOf(id, generation)
+		}); err != nil {
+			return err
 		}
 	}
 	for _, trace := range r.Traces {
@@ -145,6 +211,13 @@ func (s *state) apply(r Record, pos position, decisions map[string]sampleDecisio
 		s.deliveryKeys[deliveryKey{target: page.Target, pageID: page.PageID}] = len(s.deliveries)
 		s.deliveries = append(s.deliveries, page)
 		s.checkpoints[page.Target] = page
+		if r.Watermark != nil {
+			watermark := r.Watermark.Clone()
+			s.watermarks[watermark.Target] = watermark
+		}
+	case WatermarkRecord:
+		watermark := r.Watermark.Clone()
+		s.watermarks[watermark.Target] = watermark
 	}
 }
 

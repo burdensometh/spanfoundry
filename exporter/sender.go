@@ -13,6 +13,7 @@ import (
 
 	"spanfoundry/assemble"
 	"spanfoundry/intake"
+	"spanfoundry/query"
 	"spanfoundry/store"
 )
 
@@ -32,10 +33,53 @@ type Acknowledgment struct {
 }
 
 type Result struct {
-	Page             Page            `json:"page"`
-	Ack              *Acknowledgment `json:"ack,omitempty"`
+	Page             Page             `json:"page"`
+	Ack              *Acknowledgment  `json:"ack,omitempty"`
+	CommitGeneration uint64           `json:"commitGeneration,omitempty"`
+	AlreadyConfirmed bool             `json:"alreadyConfirmed,omitempty"`
+	Watermark        *store.Watermark `json:"watermark,omitempty"`
+}
+
+// SwitchResult reports a conversion from the v1 global cursor to per-segment
+// positions. Switched distinguishes a fresh conversion from a rerun that found
+// the switch already installed.
+type SwitchResult struct {
+	Watermark        store.Watermark `json:"watermark"`
 	CommitGeneration uint64          `json:"commitGeneration,omitempty"`
-	AlreadyConfirmed bool            `json:"alreadyConfirmed,omitempty"`
+	Switched         bool            `json:"switched"`
+}
+
+// SwitchRequest is the caller's original delivery query. The confirmed prefix
+// these conditions select at the fixed read is what the switch converts.
+type SwitchRequest struct {
+	Target     string
+	Generation uint64
+	After      string
+	Service    string
+	Window     query.Window
+}
+
+func (s *Sender) Switch(request SwitchRequest) (SwitchResult, error) {
+	if !assemble.ValidLabel(request.Target) || request.Generation == 0 ||
+		(request.After != "" && !assemble.ValidID(request.After, 16)) ||
+		(request.Service != "" && !assemble.ValidLabel(request.Service)) {
+		return SwitchResult{}, ErrInvalid
+	}
+	if err := request.Window.Validate(); err != nil {
+		return SwitchResult{}, errors.Join(ErrInvalid, err)
+	}
+	if _, ok := s.targets[request.Target]; !ok {
+		return SwitchResult{}, ErrTarget
+	}
+	watermark, generation, switched, err := s.archive.Switch(store.SwitchRequest{
+		Target: request.Target, Generation: request.Generation, After: request.After,
+		Service: request.Service,
+		Window:  store.Window{From: request.Window.From, Until: request.Window.Until},
+	})
+	if err != nil {
+		return SwitchResult{}, err
+	}
+	return SwitchResult{Watermark: watermark, CommitGeneration: generation, Switched: switched}, nil
 }
 
 type Sender struct {
@@ -78,6 +122,13 @@ func (s *Sender) Deliver(ctx context.Context, request Request) (Result, error) {
 	if !ok {
 		return Result{}, ErrTarget
 	}
+	switched, hasWatermark, err := s.archive.Watermark(request.Target)
+	if err != nil {
+		return Result{}, err
+	}
+	if hasWatermark {
+		return s.deliverSwitched(ctx, target, request, switched)
+	}
 	snapshot, err := s.archive.Snapshot(request.Generation)
 	if err != nil {
 		return Result{}, err
@@ -112,6 +163,58 @@ func (s *Sender) Deliver(ctx context.Context, request Request) (Result, error) {
 	})
 	result.Ack = &ack
 	result.CommitGeneration = position
+	return result, err
+}
+
+// deliverSwitched continues a target through its installed segment watermark.
+// The fixed read, filters and cursor must be the ones the switch converted.
+// A page built from the request is either the next continuation position or a
+// retry of a page that was already confirmed; anything else refuses.
+func (s *Sender) deliverSwitched(ctx context.Context, target string, request Request, watermark store.Watermark) (Result, error) {
+	if request.Generation != watermark.Generation || request.Service != watermark.Service ||
+		(request.Window.From != nil && watermark.From != nil && *request.Window.From != *watermark.From) ||
+		(request.Window.From == nil) != (watermark.From == nil) ||
+		(request.Window.Until != nil && watermark.Until != nil && *request.Window.Until != *watermark.Until) ||
+		(request.Window.Until == nil) != (watermark.Until == nil) {
+		return Result{}, errors.Join(store.ErrWatermarkMismatch, ErrInvalid)
+	}
+	snapshot, err := s.archive.Snapshot(request.Generation)
+	if err != nil {
+		return Result{}, err
+	}
+	page, err := buildPage(ctx, snapshot, request)
+	if err != nil {
+		return Result{}, err
+	}
+	result := Result{Page: page, Watermark: &watermark}
+	if len(page.Traces) == 0 {
+		return result, nil
+	}
+	if old, ok, err := s.archive.HasDelivery(request.Target, page.ID); err != nil {
+		return Result{}, err
+	} else if ok {
+		result.Ack = &Acknowledgment{PageID: old.PageID, Receipt: old.Receipt}
+		result.AlreadyConfirmed = true
+		return result, nil
+	}
+	if request.After != watermark.Next {
+		return Result{}, errors.Join(store.ErrWatermarkGap, ErrInvalid)
+	}
+	ack, err := s.send(ctx, target, page)
+	if err != nil {
+		return Result{}, err
+	}
+	ids := make([]string, 0, len(page.Traces))
+	for _, trace := range page.Traces {
+		ids = append(ids, trace.ID)
+	}
+	position, advanced, err := s.archive.Advance(store.Delivery{
+		Target: page.Target, PageID: ack.PageID, Receipt: ack.Receipt,
+		After: page.After, Next: page.Next, Generation: page.Generation, TraceIDs: ids,
+	})
+	result.Ack = &ack
+	result.CommitGeneration = position
+	result.Watermark = &advanced
 	return result, err
 }
 
