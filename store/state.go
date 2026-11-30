@@ -34,6 +34,11 @@ type policyRef struct {
 	generation uint64
 }
 
+type overrideRef struct {
+	override   sample.Override
+	generation uint64
+}
+
 type state struct {
 	generation    uint64
 	records       []position
@@ -43,6 +48,7 @@ type state struct {
 	sourceRecords map[string][]sourceRef
 	policies      []policyRef
 	schedule      sample.Schedule
+	overrides     []overrideRef
 	deliveries    []Delivery
 	deliveryKeys  map[deliveryKey]int
 	checkpoints   map[string]Delivery
@@ -82,6 +88,12 @@ func (s *state) validate(r Record, replay bool) error {
 				return sample.ErrPolicyVersion
 			}
 		}
+	case OverrideRecord:
+		for _, ref := range s.overrides {
+			if ref.override.Version == r.Override.Version {
+				return sample.ErrOverrideVersion
+			}
+		}
 	case DeliveryRecord:
 		key := deliveryKey{target: r.Delivery.Target, pageID: r.Delivery.PageID}
 		if _, exists := s.deliveryKeys[key]; exists {
@@ -119,7 +131,7 @@ func (s *state) apply(r Record, pos position, decisions map[string]sampleDecisio
 		id := stored.Revision.TraceID
 		decision, ok := decisions[id]
 		if !ok {
-			decision = sample.LegacyDecision(stored.Keep)
+			decision = stored.Decision()
 		}
 		s.traces[id] = append(s.traces[id], traceRef{
 			generation: r.Generation, pos: pos, ordinal: ordinal, decision: decision,
@@ -140,6 +152,8 @@ func (s *state) apply(r Record, pos position, decisions map[string]sampleDecisio
 		policy := r.Policy.Clone()
 		s.policies = append(s.policies, policyRef{policy: policy, generation: r.Generation})
 		_ = s.schedule.Add(policy) // The version and rule bounds were validated.
+	case OverrideRecord:
+		s.overrides = append(s.overrides, overrideRef{override: *r.Override, generation: r.Generation})
 	case DeliveryRecord:
 		page := cloneDelivery(*r.Delivery)
 		s.deliveryKeys[deliveryKey{target: page.Target, pageID: page.PageID}] = len(s.deliveries)
@@ -159,6 +173,15 @@ func at(refs []traceRef, generation uint64) (traceRef, bool) {
 		return traceRef{}, false
 	}
 	return refs[index-1], true
+}
+
+func atOverride(refs []overrideRef, version, generation uint64) (sample.Override, bool) {
+	for _, ref := range refs {
+		if ref.override.Version == version && ref.generation <= generation {
+			return ref.override, true
+		}
+	}
+	return sample.Override{}, false
 }
 
 func cloneDelivery(page Delivery) Delivery {

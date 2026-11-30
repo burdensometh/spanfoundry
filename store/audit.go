@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"spanfoundry/intake"
+	"spanfoundry/sample"
 )
 
 type SegmentAudit struct {
@@ -27,14 +28,18 @@ type Audit struct {
 	Segments          []SegmentAudit          `json:"segments"`
 	Retained          int                     `json:"retained"`
 	Dropped           int                     `json:"dropped"`
+	Overrides         int                     `json:"overrides"`
+	Overridden        int                     `json:"overridden"`
 	Sources           []intake.SourceProgress `json:"sources"`
 	CheckpointTargets []string                `json:"checkpointTargets"`
 }
 
 type auditState struct {
-	sources   map[string]intake.SourceProgress
-	decisions map[string]bool
-	ledger    deliveryAudit
+	sources    map[string]intake.SourceProgress
+	decisions  map[string]sampleDecision
+	overrides  map[uint64]sample.Override
+	overridden int
+	ledger     deliveryAudit
 }
 
 func (a *Archive) Verify(through uint64) (Audit, error) {
@@ -56,7 +61,8 @@ func (a *Archive) Verify(through uint64) (Audit, error) {
 	}
 	verify := auditState{
 		sources:   make(map[string]intake.SourceProgress),
-		decisions: make(map[string]bool),
+		decisions: make(map[string]sampleDecision),
+		overrides: make(map[uint64]sample.Override),
 		ledger:    newDeliveryAudit(),
 	}
 	for generation := uint64(1); generation <= through; generation++ {
@@ -81,14 +87,23 @@ func (a *Archive) Verify(through uint64) (Audit, error) {
 	}
 	for id, observed := range verify.decisions {
 		ref, ok := at(a.index.traces[id], through)
-		if !ok || ref.decision.Keep != observed {
+		if !ok || ref.decision.Keep != observed.Keep ||
+			ref.decision.OverrideVersion != observed.OverrideVersion {
 			return Audit{}, errors.New("read visibility differs from archived decision")
 		}
-		if observed {
+		if observed.Keep {
 			report.Retained++
 		} else {
 			report.Dropped++
 		}
+	}
+	report.Overridden = verify.overridden
+	for _, override := range verify.overrides {
+		ref, ok := atOverride(a.index.overrides, override.Version, through)
+		if !ok || ref != override {
+			return Audit{}, errors.New("override activation differs from archive")
+		}
+		report.Overrides++
 	}
 	for source, progress := range verify.sources {
 		if through == a.index.generation && a.index.sources[source] != progress {
@@ -127,13 +142,22 @@ func (a *auditState) observe(r Record) error {
 		progress.Batches++
 		a.sources[r.Batch.Source] = progress
 	}
+	if r.Override != nil {
+		a.overrides[r.Override.Version] = *r.Override
+	}
 	if r.Delivery != nil {
 		if err := a.ledger.observe(*r.Delivery); err != nil {
 			return err
 		}
 	}
 	for _, trace := range r.Traces {
-		a.decisions[trace.Revision.TraceID] = trace.Keep
+		decision := trace.Decision()
+		a.decisions[trace.Revision.TraceID] = decision
+		// Only span transactions publish new sampling decisions. A seal
+		// preserves the earlier decision and must not recount it.
+		if r.Kind == BatchRecord && decision.OverrideVersion != 0 {
+			a.overridden++
+		}
 	}
 	return nil
 }

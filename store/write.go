@@ -65,6 +65,7 @@ func (a *Archive) mergeBatch(r *Record) (intake.Receipt, map[string]sampleDecisi
 	}
 	slices.Sort(ids)
 	policy := a.index.schedule.Active(r.CommittedAt)
+	overrides := a.committedOverrides()
 	decisions := make(map[string]sampleDecision, len(ids))
 	for _, id := range ids {
 		var previous assemble.Revision
@@ -85,10 +86,26 @@ func (a *Archive) mergeBatch(r *Record) (intake.Receipt, map[string]sampleDecisi
 			continue
 		}
 		decision := sample.Evaluate(policy, change.Graph)
+		if override, ok := sample.SelectOverride(overrides, id, r.CommittedAt); ok {
+			decision = sample.EvaluateOverride(override)
+		}
 		decisions[id] = decision
-		r.Traces = append(r.Traces, StoredTrace{Revision: change.Revision, Keep: decision.Keep})
+		r.Traces = append(r.Traces, StoredTrace{
+			Revision: change.Revision, Keep: decision.Keep, OverrideVersion: decision.OverrideVersion,
+		})
 	}
 	return receipt, decisions, nil
+}
+
+// committedOverrides returns a snapshot of every override activation record
+// already in the index. Merge only consults these, so an override can never
+// affect a revision committed before its own activation record.
+func (a *Archive) committedOverrides() []sample.Override {
+	overrides := make([]sample.Override, 0, len(a.index.overrides))
+	for _, ref := range a.index.overrides {
+		overrides = append(overrides, ref.override)
+	}
+	return overrides
 }
 
 func (a *Archive) Activate(policy sample.Policy) (uint64, error) {
@@ -100,6 +117,25 @@ func (a *Archive) Activate(policy sample.Policy) (uint64, error) {
 	record := a.newRecord(PolicyRecord)
 	copy := policy.Clone()
 	record.Policy = &copy
+	err := a.append(record, nil)
+	if err != nil && !errors.Is(err, ErrAlreadyCommitted) {
+		return 0, err
+	}
+	return record.Generation, err
+}
+
+// ActivateOverride publishes an operator hold. It applies to new revisions of
+// the named trace whose commit time falls inside the override's half-open
+// window. Existing decisions are left untouched.
+func (a *Archive) ActivateOverride(override sample.Override) (uint64, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.writable(); err != nil {
+		return 0, err
+	}
+	record := a.newRecord(OverrideRecord)
+	copy := override
+	record.Override = &copy
 	err := a.append(record, nil)
 	if err != nil && !errors.Is(err, ErrAlreadyCommitted) {
 		return 0, err
@@ -129,7 +165,9 @@ func (a *Archive) Seal(id string) (assemble.Revision, error) {
 	if err != nil {
 		return assemble.Revision{}, err
 	}
-	record.Traces = []StoredTrace{{Revision: next, Keep: stored.Keep}}
+	record.Traces = []StoredTrace{{
+		Revision: next, Keep: stored.Keep, OverrideVersion: stored.OverrideVersion,
+	}}
 	err = a.append(record, map[string]sampleDecision{id: ref.decision})
 	if err != nil && !errors.Is(err, ErrAlreadyCommitted) {
 		return assemble.Revision{}, err

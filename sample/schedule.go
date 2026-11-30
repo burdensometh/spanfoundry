@@ -6,6 +6,7 @@ import (
 )
 
 var ErrPolicyVersion = errors.New("policy version already exists")
+var ErrOverrideVersion = errors.New("override version already exists")
 
 type Schedule struct {
 	policies []Policy

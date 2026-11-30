@@ -14,13 +14,30 @@ type Kind string
 const (
 	BatchRecord    Kind = "batch"
 	PolicyRecord   Kind = "policy"
+	OverrideRecord Kind = "override"
 	SealRecord     Kind = "seal"
 	DeliveryRecord Kind = "delivery"
 )
 
+// StoredTrace keeps the published keep bit and, for a revision decided by an
+// operator override, the identifier of that override. The identifier survives
+// reopening so historical decisions are never recomputed under a later policy.
 type StoredTrace struct {
-	Revision assemble.Revision `json:"revision"`
-	Keep     bool              `json:"keep"`
+	Revision        assemble.Revision `json:"revision"`
+	Keep            bool              `json:"keep"`
+	OverrideVersion uint64            `json:"overrideVersion,omitempty"`
+}
+
+// Decision rebuilds the published decision for a stored revision. It records
+// the original override identity when present and never re-evaluates policy,
+// so a reopened archive preserves historical keep bits.
+func (t StoredTrace) Decision() sample.Decision {
+	if t.OverrideVersion != 0 {
+		return sample.Decision{
+			Keep: t.Keep, OverrideVersion: t.OverrideVersion, Rationale: sample.OverrideRationale,
+		}
+	}
+	return sample.LegacyDecision(t.Keep)
 }
 
 // Delivery is written after the destination has confirmed application.
@@ -54,13 +71,14 @@ func (d Delivery) Validate() error {
 }
 
 type Record struct {
-	Kind        Kind           `json:"kind"`
-	Generation  uint64         `json:"generation"`
-	CommittedAt int64          `json:"committedUnixNano"`
-	Batch       *intake.Batch  `json:"batch,omitempty"`
-	Traces      []StoredTrace  `json:"traces,omitempty"`
-	Policy      *sample.Policy `json:"policy,omitempty"`
-	Delivery    *Delivery      `json:"delivery,omitempty"`
+	Kind        Kind             `json:"kind"`
+	Generation  uint64           `json:"generation"`
+	CommittedAt int64            `json:"committedUnixNano"`
+	Batch       *intake.Batch    `json:"batch,omitempty"`
+	Traces      []StoredTrace    `json:"traces,omitempty"`
+	Policy      *sample.Policy   `json:"policy,omitempty"`
+	Override    *sample.Override `json:"override,omitempty"`
+	Delivery    *Delivery        `json:"delivery,omitempty"`
 }
 
 func (r Record) validate(previous uint64) error {
@@ -69,7 +87,7 @@ func (r Record) validate(previous uint64) error {
 	}
 	switch r.Kind {
 	case BatchRecord:
-		if r.Batch == nil || r.Policy != nil || r.Delivery != nil {
+		if r.Batch == nil || r.Policy != nil || r.Override != nil || r.Delivery != nil {
 			return errors.New("invalid v1 batch shape")
 		}
 		// Replay trusts v1's framing plus span invariants. The network
@@ -84,19 +102,26 @@ func (r Record) validate(previous uint64) error {
 			}
 		}
 	case PolicyRecord:
-		if r.Policy == nil || r.Batch != nil || r.Delivery != nil || len(r.Traces) != 0 {
+		if r.Policy == nil || r.Batch != nil || r.Override != nil || r.Delivery != nil || len(r.Traces) != 0 {
 			return errors.New("invalid v1 policy shape")
 		}
 		if err := r.Policy.Validate(); err != nil {
 			return err
 		}
+	case OverrideRecord:
+		if r.Override == nil || r.Batch != nil || r.Policy != nil || r.Delivery != nil || len(r.Traces) != 0 {
+			return errors.New("invalid v1 override shape")
+		}
+		if err := r.Override.Validate(); err != nil {
+			return err
+		}
 	case SealRecord:
 		if len(r.Traces) != 1 || r.Traces[0].Revision.State != assemble.Sealed ||
-			r.Batch != nil || r.Policy != nil || r.Delivery != nil {
+			r.Batch != nil || r.Policy != nil || r.Override != nil || r.Delivery != nil {
 			return errors.New("invalid v1 seal shape")
 		}
 	case DeliveryRecord:
-		if r.Delivery == nil || r.Batch != nil || r.Policy != nil || len(r.Traces) != 0 ||
+		if r.Delivery == nil || r.Batch != nil || r.Policy != nil || r.Override != nil || len(r.Traces) != 0 ||
 			r.Delivery.Generation > previous {
 			return errors.New("invalid v1 delivery shape")
 		}

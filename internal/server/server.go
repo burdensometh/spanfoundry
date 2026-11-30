@@ -37,6 +37,8 @@ func New(archive *store.Archive, sender *exporter.Sender, logger *slog.Logger) h
 	routes.HandleFunc("GET /v1/policies", api.policies)
 	routes.HandleFunc("POST /v1/policies", api.activate)
 	routes.HandleFunc("GET /v1/policies/active", api.active)
+	routes.HandleFunc("GET /v1/overrides", api.overrides)
+	routes.HandleFunc("POST /v1/overrides", api.activateOverride)
 	routes.HandleFunc("POST /v1/export", api.export)
 	routes.HandleFunc("GET /v1/deliveries", api.deliveries)
 	routes.HandleFunc("GET /v1/deliveries/{target}/checkpoint", api.checkpoint)
@@ -84,6 +86,7 @@ func classify(err error) (int, string, string) {
 		return http.StatusNotFound, "not_found", err.Error()
 	case errors.Is(err, assemble.ErrConflict), errors.Is(err, assemble.ErrSealed),
 		errors.Is(err, store.ErrSourceConflict), errors.Is(err, sample.ErrPolicyVersion),
+		errors.Is(err, sample.ErrOverrideVersion),
 		errors.Is(err, store.ErrDeliveryConflict):
 		return http.StatusConflict, "conflict", err.Error()
 	case errors.Is(err, assemble.ErrInvalidGraph):

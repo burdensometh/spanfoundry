@@ -36,6 +36,8 @@ Use fresh data directories for the three-hop demo. It computes real spans for th
 | `POST /v1/traces/{id}/seal` | Empty request | Fixed terminal revision |
 | `GET /v1/policies`, `GET /v1/policies/active` | Optional `generation`, plus required `at` on `/active` | Policy versions or policy selected at a wall-clock time |
 | `POST /v1/policies` | `version`, `effectiveUnixNano`, `defaultKeepBasisPoints`, optional ordered `rules` | Activation commit generation |
+| `GET /v1/overrides` | Optional `generation` | Manual trace overrides up to the cut |
+| `POST /v1/overrides` | `version`, `traceId`, `fromUnixNano`, optional `untilUnixNano` and `reason` | Activation commit generation |
 | `POST /v1/export` | Target name, `limit`, optional `generation`, `after`, `service`, `window` | Page, destination receipt, and commit generation |
 | `GET /v1/deliveries`, `GET /v1/deliveries/{target}/checkpoint` | Optional `target` on list | Confirmed pages or latest confirmed cursor for target |
 | `GET /v1/sources/{source}` | Optional `generation`, commit cursor `after`, and `limit` | Source progress and original v1 batch locations |
@@ -47,6 +49,8 @@ The receiver implements `POST /v1/pages`, `GET /v1/pages`, and `GET /v1/pages/{i
 A span carries a lower-case nonzero 16-byte trace ID, nonzero 8-byte span ID, optional parent ID, service, operation, source, clock, interval and status. The OTLP subset supports resource `service.name`, optional `spanfoundry.clock`, scope envelopes, completed spans and scalar attributes. Time fields in OTLP are decimal strings. Native spans use `startUnixNano`, `endUnixNano`, `traceId`, `spanId`, `parentSpanId`, `name`, `service`, `source`, `clock`, `status` and optional string `attributes`. Queries use half-open windows over the earliest member start. Clocks within a domain can be compared for local interval overlap. Cross-domain path edges carry an uncertainty marker. Exported path IDs are computed on the shipped projection using inclusive durations.
 
 The default policy keeps all traces. An activated policy selects the first matching rule, followed by the default deterministic rate. A rule accepts `name`, optional `service`, `requireError`, `onlyComplete`, `minDurationNanos`, and `keep`. A published v1 decision reopens with its original keep bit and unknown rationale.
+
+An override is an operator's manual hold on one trace during incident handling. It names a `traceId` and a half-open window `[fromUnixNano, untilUnixNano)` measured at commit time; an omitted or zero `untilUnixNano` leaves the hold open-ended. Only new revisions of that trace committed inside the window are affected, and they are always kept, taking precedence over the active policy. Each affected decision records the override's `version` and an `override` rationale. Once the window closes or a higher-version override replaces it, later revisions follow the ordinary policy again, while already published decisions keep their original override identity and are never recomputed. Override activations and the decisions they produced are stored as separate archive records, so both can be audited independently after reopening. A reopen across an expiry boundary continues with the ordinary policy for new revisions.
 
 ## Archive and checks
 

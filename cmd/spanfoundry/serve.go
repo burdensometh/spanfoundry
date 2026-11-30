@@ -45,7 +45,7 @@ type faultFlags struct {
 
 func (f *faultFlags) bind(flags *flag.FlagSet) {
 	flags.StringVar(&f.stage, "fault-stage", "", "inject before-append, before-sync or after-sync")
-	flags.StringVar(&f.kind, "fault-kind", "", "fault on batch, seal, policy or delivery")
+	flags.StringVar(&f.kind, "fault-kind", "", "fault on batch, seal, policy, override or delivery")
 	flags.StringVar(&f.mode, "fault-mode", "error", "return an I/O error or exit the process")
 	flags.Uint64Var(&f.generation, "fault-generation", 0, "exact transaction generation to interrupt")
 }
@@ -64,7 +64,7 @@ func (f faultFlags) configure() (store.Fault, error) {
 		return nil, errors.New("fault requires a valid stage, explicit generation and error or exit mode")
 	}
 	switch kind {
-	case store.BatchRecord, store.SealRecord, store.PolicyRecord, store.DeliveryRecord:
+	case store.BatchRecord, store.SealRecord, store.PolicyRecord, store.OverrideRecord, store.DeliveryRecord:
 	default:
 		return nil, errors.New("fault requires an explicit operation kind")
 	}

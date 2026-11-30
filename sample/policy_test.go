@@ -45,3 +45,87 @@ func TestSamplingScheduleAndEvaluation(t *testing.T) {
 		t.Fatal(d)
 	}
 }
+
+func TestOverrideHalfOpenWindowAndSelection(t *testing.T) {
+	override := Override{
+		Version: 4, TraceID: "00000000000000000000000000000001",
+		From: 100, Until: 200,
+	}
+	if err := override.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for at, want := range map[int64]bool{99: false, 100: true, 199: true, 200: false, 201: false} {
+		if have := override.AppliesTo(at); have != want {
+			t.Fatalf("at %d: applies %v want %v", at, have, want)
+		}
+	}
+	open := Override{Version: 5, TraceID: override.TraceID, From: 300}
+	if err := open.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if !open.AppliesTo(1 << 62) {
+		t.Fatal("open override should not expire")
+	}
+
+	other := Override{Version: 3, TraceID: "00000000000000000000000000000002", From: 100, Until: 200}
+	superseding := Override{Version: 6, TraceID: override.TraceID, From: 100, Until: 500}
+	overrides := []Override{override, other, superseding}
+	for at, want := range map[int64]uint64{100: 6, 150: 6, 250: 6, 499: 6, 500: 0, 99: 0} {
+		active, ok := SelectOverride(overrides, override.TraceID, at)
+		if want == 0 {
+			if ok {
+				t.Fatalf("at %d: unexpected override %+v", at, active)
+			}
+			continue
+		}
+		if !ok || active.Version != want {
+			t.Fatalf("at %d: got %+v want version %d", at, active, want)
+		}
+	}
+	if d := EvaluateOverride(override); !d.Keep || d.OverrideVersion != 4 || d.Rationale != OverrideRationale {
+		t.Fatal(d)
+	}
+	if d := EvaluateOverride(open); !d.Keep || d.OverrideVersion != 5 {
+		t.Fatalf("an override always keeps: %+v", d)
+	}
+}
+
+func TestOverrideSupersededByReplacement(t *testing.T) {
+	trace := "00000000000000000000000000000001"
+	// Older and newer windows overlap in [150, 200). The newer version names
+	// the decision inside the overlap.
+	older := Override{Version: 1, TraceID: trace, From: 100, Until: 300}
+	newer := Override{Version: 2, TraceID: trace, From: 150, Until: 200}
+	overrides := []Override{older, newer}
+	if active, _ := SelectOverride(overrides, trace, 120); active.Version != 1 {
+		t.Fatalf("before replacement: %+v", active)
+	}
+	for _, at := range []int64{150, 175, 199} {
+		if active, ok := SelectOverride(overrides, trace, at); !ok || active.Version != 2 {
+			t.Fatalf("at %d: got %+v want version 2", at, active)
+		}
+	}
+	// After the newer window closes the older one resumes.
+	if active, ok := SelectOverride(overrides, trace, 250); !ok || active.Version != 1 {
+		t.Fatalf("after replacement: %+v %v", active, ok)
+	}
+}
+
+func TestOverrideValidation(t *testing.T) {
+	valid := Override{Version: 1, TraceID: "0000000000000000000000000000000a", From: 5}
+	if err := valid.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []Override{
+		{Version: 0, TraceID: valid.TraceID},
+		{Version: 1, TraceID: "not-a-trace"},
+		{Version: 1, TraceID: valid.TraceID, From: -1},
+		{Version: 1, TraceID: valid.TraceID, From: 10, Until: 10},
+		{Version: 1, TraceID: valid.TraceID, From: 10, Until: 9},
+		{Version: 1, TraceID: valid.TraceID, From: 1, Reason: "bad\nreason"},
+	} {
+		if err := bad.Validate(); err == nil {
+			t.Fatalf("expected invalid: %+v", bad)
+		}
+	}
+}

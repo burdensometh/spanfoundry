@@ -88,6 +88,26 @@ func (s Snapshot) AuditPolicy(timestamp int64) (sample.Policy, error) {
 	return sample.Select(policies, timestamp), nil
 }
 
+// Overrides returns every commit-visible override activation record up to the
+// snapshot's cut. They are independent of the policy schedule so both can be
+// checked separately after reopening.
+func (s Snapshot) Overrides() ([]sample.Override, error) {
+	a := s.archive
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.closed {
+		return nil, ErrClosed
+	}
+	result := make([]sample.Override, 0, len(a.index.overrides))
+	for _, ref := range a.index.overrides {
+		if ref.generation > s.Generation {
+			break
+		}
+		result = append(result, ref.override)
+	}
+	return result, nil
+}
+
 func (a *Archive) Checkpoint(target string) (Delivery, error) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
