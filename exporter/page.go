@@ -31,12 +31,18 @@ type Request struct {
 	Service    string       `json:"service,omitempty"`
 }
 
+// ExportTrace carries the shipped projection for one trace. Members are the
+// selected service's spans; Roots are members with no parent field; Edges are
+// parent links whose parent is also selected; References preserve the parent
+// ID for a selected child whose parent was filtered out of the view or has not
+// arrived at the fixed generation. A reference never turns its child into a
+// root, so a receiver can distinguish a true root from a causal boundary.
 type ExportTrace struct {
-	ID       string          `json:"traceId"`
-	Revision uint64          `json:"revision"`
-	State    assemble.State  `json:"state"`
-	Members  []assemble.Span `json:"members"`
-	Path     []string        `json:"path"`
+	ID       string         `json:"traceId"`
+	Revision uint64         `json:"revision"`
+	State    assemble.State `json:"state"`
+	query.Projection
+	Path []string `json:"path"`
 }
 
 type Page struct {
@@ -86,7 +92,7 @@ func buildPage(ctx context.Context, snapshot store.Snapshot, request Request) (P
 		}
 		page.Traces = append(page.Traces, ExportTrace{
 			ID: trace.Revision.TraceID, Revision: trace.Revision.Generation,
-			State: trace.Revision.State, Members: projection.Members,
+			State: trace.Revision.State, Projection: projection,
 			Path: projectedPath(projection),
 		})
 		page.Next = trace.Revision.TraceID
@@ -102,18 +108,24 @@ func buildPage(ctx context.Context, snapshot store.Snapshot, request Request) (P
 }
 
 // The receiver's path is a compact list through the shipped projection.
-// For historical consumers its weight is the sum of span durations.
+// For historical consumers its weight is the sum of span durations. It starts
+// only at a true root (a selected member with no parent) and follows visible
+// parent edges, so a selected child whose parent was filtered or has not
+// arrived is never promoted to a root; its boundary survives in References.
 func projectedPath(projection query.Projection) []string {
 	members := make(map[string]assemble.Span, len(projection.Members))
 	children := make(map[string][]string)
-	rootSet := make(map[string]bool, len(projection.Members))
 	for _, span := range projection.Members {
 		members[span.ID] = span
-		rootSet[span.ID] = true
 	}
 	for _, edge := range projection.Edges {
 		children[edge.Parent] = append(children[edge.Parent], edge.Child)
-		delete(rootSet, edge.Child)
+	}
+	rootSet := make(map[string]bool, len(projection.Roots))
+	for _, id := range projection.Roots {
+		if _, ok := members[id]; ok {
+			rootSet[id] = true
+		}
 	}
 
 	type route struct {
@@ -215,11 +227,62 @@ func validateMembers(trace ExportTrace) error {
 		}
 		index[span.ID] = span
 	}
+	visible := make(map[string]string, len(trace.Members)) // child -> visible parent
+	rootSet := make(map[string]bool, len(trace.Roots))
+	for _, id := range trace.Roots {
+		span, ok := index[id]
+		if !ok || rootSet[id] || span.Parent() != "" {
+			return errors.New("invalid projected root")
+		}
+		rootSet[id] = true
+	}
+	boundary := make(map[string]query.Boundary)
+	for _, edge := range trace.Edges {
+		child, present := index[edge.Child]
+		_, parentSelected := index[edge.Parent]
+		if !present || !parentSelected || !edge.Present || child.Parent() != edge.Parent ||
+			visible[edge.Child] != "" {
+			return errors.New("invalid projected edge")
+		}
+		visible[edge.Child] = edge.Parent
+	}
+	for _, ref := range trace.References {
+		child, present := index[ref.Child]
+		if !present || child.Parent() != ref.Parent || visible[ref.Child] != "" ||
+			boundary[ref.Child] != "" {
+			return errors.New("invalid projected reference")
+		}
+		// A reference exists exactly when the parent is not a selected member
+		// of this view. OutsideService means the fixed visible generation
+		// contains the parent in another service; MissingParent means it has
+		// not arrived. The receiver cannot recompute which from the service
+		// view alone, so it trusts the boundary tag while keeping the parent ID.
+		if _, selected := index[ref.Parent]; selected {
+			return errors.New("reference names a selected parent")
+		}
+		switch ref.Boundary {
+		case query.OutsideService, query.MissingParent:
+		default:
+			return errors.New("unknown reference boundary")
+		}
+		boundary[ref.Child] = ref.Boundary
+	}
+	for _, span := range trace.Members {
+		parent := span.Parent()
+		switch {
+		case parent == "":
+			if !rootSet[span.ID] {
+				return errors.New("member without parent is not a projected root")
+			}
+		case visible[span.ID] == "" && boundary[span.ID] == "":
+			return errors.New("member with parent has no projected relation")
+		}
+	}
 	var parent string
 	used := make(map[string]bool, len(trace.Path))
 	for _, step := range trace.Path {
-		span, present := index[step]
-		if !present || used[step] || (parent != "" && span.Parent() != parent) {
+		_, present := index[step]
+		if !present || used[step] || (parent != "" && visible[step] != parent) {
 			return errors.New("invalid projected path")
 		}
 		used[step] = true
