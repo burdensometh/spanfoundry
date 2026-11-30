@@ -104,14 +104,50 @@ func (a *API) seal(w http.ResponseWriter, r *http.Request) {
 		bad(w, errors.New("invalid trace identifier"))
 		return
 	}
-	revision, err := a.archive.Seal(id)
+	requirements, err := decodeSeal(w, r)
+	if err != nil {
+		bad(w, err)
+		return
+	}
+	outcome, err := a.archive.Seal(id, requirements)
 	if errors.Is(err, store.ErrAlreadyCommitted) {
-		a.responseInterrupted(w, revision.Generation)
+		a.responseInterrupted(w, outcome.Generation)
 		return
 	}
 	if err != nil {
 		a.fail(w, r, err)
 		return
 	}
-	send(w, http.StatusOK, revision)
+	// A pending seal keeps the trace writable and reports the outstanding
+	// watermarks so an upstream can decide when to retry.
+	status := http.StatusOK
+	if outcome.Pending {
+		status = http.StatusAccepted
+	}
+	send(w, status, outcome)
+}
+
+type sealRequest struct {
+	Sources []store.SealWatermark `json:"sources"`
+}
+
+// decodeSeal accepts {"sources":[{"source":...,"sequence":...}]} or an empty
+// body. An empty body binds nothing, which the archive rejects because a
+// trace always has at least one participating source.
+func decodeSeal(w http.ResponseWriter, r *http.Request) (store.SealRequirements, error) {
+	var request sealRequest
+	if err := decode(w, r, &request); err != nil {
+		return nil, err
+	}
+	requirements := make(store.SealRequirements, len(request.Sources))
+	for _, watermark := range request.Sources {
+		if !assemble.ValidLabel(watermark.Source) || watermark.Sequence == 0 {
+			return nil, errors.New("seal sources require a name and positive sequence")
+		}
+		if _, exists := requirements[watermark.Source]; exists {
+			return nil, errors.New("duplicate seal source")
+		}
+		requirements[watermark.Source] = watermark.Sequence
+	}
+	return requirements, nil
 }

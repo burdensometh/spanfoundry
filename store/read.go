@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+
+	"spanfoundry/assemble"
 )
 
 type Trace struct {
 	StoredTrace
 	Decision sampleDecision `json:"decision"`
+	Seal     *SealStamp     `json:"seal,omitempty"`
 }
 
 type Snapshot struct {
@@ -92,7 +95,15 @@ func (s Snapshot) Read(id string) (Trace, error) {
 		return Trace{}, ErrNotFound
 	}
 	stored, err := a.readTrace(ref)
-	return Trace{StoredTrace: stored, Decision: ref.decision}, err
+	if err != nil {
+		return Trace{}, err
+	}
+	result := Trace{StoredTrace: stored, Decision: ref.decision}
+	if seal, ok := a.index.seals[id]; ok && stored.Revision.State == assemble.Sealed {
+		copy := seal.Clone()
+		result.Seal = &copy
+	}
+	return result, nil
 }
 
 func (s Snapshot) IDs(after string) ([]string, error) {
@@ -163,7 +174,15 @@ func (s Snapshot) readForScan(id string) (Trace, int64, error) {
 		return Trace{}, 0, ErrNotFound
 	}
 	trace, err := a.readTrace(ref)
-	return Trace{StoredTrace: trace, Decision: ref.decision}, ref.pos.Size, err
+	if err != nil {
+		return Trace{}, 0, err
+	}
+	result := Trace{StoredTrace: trace, Decision: ref.decision}
+	if seal, ok := a.index.seals[id]; ok && trace.Revision.State == assemble.Sealed {
+		copy := seal.Clone()
+		result.Seal = &copy
+	}
+	return result, ref.pos.Size, nil
 }
 
 func (a *Archive) Record(generation uint64) (Record, RecordLocation, error) {

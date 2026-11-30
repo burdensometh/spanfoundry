@@ -46,6 +46,7 @@ type state struct {
 	deliveries    []Delivery
 	deliveryKeys  map[deliveryKey]int
 	checkpoints   map[string]Delivery
+	seals         map[string]SealStamp
 }
 
 func newState() state {
@@ -56,6 +57,7 @@ func newState() state {
 		sourceRecords: make(map[string][]sourceRef),
 		deliveryKeys:  make(map[deliveryKey]int),
 		checkpoints:   make(map[string]Delivery),
+		seals:         make(map[string]SealStamp),
 	}
 }
 
@@ -92,6 +94,14 @@ func (s *state) validate(r Record, replay bool) error {
 			if !ok || !trace.decision.Keep {
 				return errors.New("delivery contains trace outside its kept view")
 			}
+		}
+	case SealRecord:
+		id := r.Traces[0].Revision.TraceID
+		if len(s.traces[id]) == 0 {
+			return errors.New("seal refers to an unknown trace")
+		}
+		if _, ok := s.seals[id]; ok {
+			return errors.New("trace is already sealed")
 		}
 	}
 	for _, trace := range r.Traces {
@@ -145,6 +155,8 @@ func (s *state) apply(r Record, pos position, decisions map[string]sampleDecisio
 		s.deliveryKeys[deliveryKey{target: page.Target, pageID: page.PageID}] = len(s.deliveries)
 		s.deliveries = append(s.deliveries, page)
 		s.checkpoints[page.Target] = page
+	case SealRecord:
+		s.seals[r.Traces[0].Revision.TraceID] = r.Seal.Clone()
 	}
 }
 

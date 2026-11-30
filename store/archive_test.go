@@ -223,3 +223,84 @@ func TestConcurrentBatchesPublishDistinctGenerations(t *testing.T) {
 		t.Fatalf("status %+v %v", s, err)
 	}
 }
+
+func TestSealWaitsForEveryParticipatingSource(t *testing.T) {
+	dir := t.TempDir()
+	a, err := store.Open(dir, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	root := span("edge", 40, 1, nil)
+	child := span("worker", 40, 2, &root.ID)
+	if _, err := a.Accept(incoming(1, child)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Accept(incoming(1, root)); err != nil {
+		t.Fatal(err)
+	}
+	traceID := root.TraceID
+
+	// Both participating sources must be named. A bound above the confirmed
+	// watermark keeps the trace writable and reports the shortfall.
+	pending, err := a.Seal(traceID, store.SealRequirements{"edge": 2, "worker": 1})
+	if err != nil || !pending.Pending || pending.Sealed {
+		t.Fatalf("pending: %+v %v", pending, err)
+	}
+	if len(pending.Missing) != 1 || pending.Missing[0].Source != "edge" ||
+		pending.Missing[0].Required != 2 || pending.Missing[0].Confirmed != 1 {
+		t.Fatalf("missing: %+v", pending.Missing)
+	}
+	view, _ := a.Snapshot(0)
+	trace, err := view.Read(traceID)
+	if err != nil || trace.Revision.State != assemble.Complete || trace.Seal != nil {
+		t.Fatalf("pending trace stayed writable: %+v %v", trace, err)
+	}
+
+	// Supplying a missing source is rejected, as is naming a nonmember.
+	if _, err := a.Seal(traceID, store.SealRequirements{"edge": 1}); !errors.Is(err, store.ErrInvalidSeal) {
+		t.Fatalf("missing source: %v", err)
+	}
+	if _, err := a.Seal(traceID, store.SealRequirements{"edge": 1, "worker": 1, "ghost": 1}); !errors.Is(err, store.ErrInvalidSeal) {
+		t.Fatalf("foreign source: %v", err)
+	}
+	if _, err := a.Seal(traceID, nil); !errors.Is(err, store.ErrInvalidSeal) {
+		t.Fatalf("empty requirements: %v", err)
+	}
+
+	// Confirming the outstanding batch lets the seal commit with both bounds.
+	if _, err := a.Accept(incoming(2, span("edge", 42, 1, nil))); err != nil {
+		t.Fatal(err)
+	}
+	sealed, err := a.Seal(traceID, store.SealRequirements{"edge": 2, "worker": 1})
+	if err != nil || !sealed.Sealed || sealed.Pending || sealed.State != assemble.Sealed {
+		t.Fatalf("sealed: %+v %v", sealed, err)
+	}
+	if len(sealed.Watermarks) != 2 || sealed.Watermarks[0].Source != "edge" ||
+		sealed.Watermarks[0].Sequence != 2 || sealed.Watermarks[1].Sequence != 1 {
+		t.Fatalf("watermarks: %+v", sealed.Watermarks)
+	}
+
+	// A retry or reopen observes exactly one terminal seal.
+	again, err := a.Seal(traceID, store.SealRequirements{"edge": 2, "worker": 1})
+	if err != nil || !again.Sealed || again.Revision != sealed.Revision {
+		t.Fatalf("retry: %+v %v", again, err)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err = store.Open(dir, store.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	reopened, err := a.Seal(traceID, store.SealRequirements{"edge": 2, "worker": 1})
+	if err != nil || !reopened.Sealed || reopened.Revision != sealed.Revision ||
+		!slices.Equal(reopened.Watermarks, sealed.Watermarks) {
+		t.Fatalf("reopen: %+v %v", reopened, err)
+	}
+	report, err := a.Verify(0)
+	if err != nil || report.Records[store.SealRecord] != 1 {
+		t.Fatalf("audit: %+v %v", report, err)
+	}
+}

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -107,34 +108,148 @@ func (a *Archive) Activate(policy sample.Policy) (uint64, error) {
 	return record.Generation, err
 }
 
-func (a *Archive) Seal(id string) (assemble.Revision, error) {
+// SealRequirements binds each participating source to the minimum sequence
+// that must already be confirmed before a trace can finalize.
+type SealRequirements map[string]uint64
+
+var ErrInvalidSeal = errors.New("invalid seal requirements")
+
+// MissingSealWatermark reports a participating source whose confirmed
+// sequence is still below the requested minimum.
+type MissingSealWatermark struct {
+	Source    string `json:"source"`
+	Required  uint64 `json:"requiredSequence"`
+	Confirmed uint64 `json:"confirmedSequence"`
+}
+
+// SealOutcome is either a pending wait or a committed terminal revision. When
+// Pending is true the request left the trace writable and names the sources
+// still outstanding in Missing.
+type SealOutcome struct {
+	TraceID    string                 `json:"traceId"`
+	Generation uint64                 `json:"viewGeneration"`
+	State      assemble.State         `json:"state"`
+	Revision   uint64                 `json:"revision,omitempty"`
+	Sealed     bool                   `json:"sealed"`
+	Pending    bool                   `json:"pending"`
+	Missing    []MissingSealWatermark `json:"missing,omitempty"`
+	Watermarks []SealWatermark        `json:"watermarks,omitempty"`
+}
+
+func (a *Archive) Seal(id string, requirements SealRequirements) (SealOutcome, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if err := a.writable(); err != nil {
-		return assemble.Revision{}, err
+		return SealOutcome{}, err
 	}
 	ref, ok := at(a.index.traces[id], a.index.generation)
 	if !ok {
-		return assemble.Revision{}, ErrNotFound
+		return SealOutcome{}, ErrNotFound
 	}
 	stored, err := a.readTrace(ref)
 	if err != nil {
-		return assemble.Revision{}, err
+		return SealOutcome{}, err
 	}
+	// A reclaimed trace stays terminal, so replaying the request observes the
+	// one committed revision rather than attempting a second seal.
 	if stored.Revision.State == assemble.Sealed {
-		return stored.Revision, nil
+		return a.sealedOutcome(id, stored), nil
+	}
+	missing, err := a.sealShortfall(stored.Revision, requirements)
+	if err != nil {
+		return SealOutcome{}, err
+	}
+	if len(missing) > 0 {
+		return SealOutcome{
+			TraceID: id, Generation: a.index.generation, State: stored.Revision.State,
+			Pending: true, Missing: missing,
+		}, nil
 	}
 	record := a.newRecord(SealRecord)
 	next, err := assemble.Seal(stored.Revision, record.Generation)
 	if err != nil {
-		return assemble.Revision{}, err
+		return SealOutcome{}, err
 	}
+	watermarks := a.sealWatermarks(stored.Revision)
 	record.Traces = []StoredTrace{{Revision: next, Keep: stored.Keep}}
+	record.Seal = &SealStamp{Sources: watermarks}
 	err = a.append(record, map[string]sampleDecision{id: ref.decision})
 	if err != nil && !errors.Is(err, ErrAlreadyCommitted) {
-		return assemble.Revision{}, err
+		return SealOutcome{}, err
 	}
-	return next, err
+	return SealOutcome{
+		TraceID: id, Generation: a.index.generation, State: assemble.Sealed, Revision: next.Generation,
+		Sealed: true, Watermarks: watermarks,
+	}, err
+}
+
+// sealShortfall confirms that the request names exactly the sources that
+// contributed members. It returns participating sources whose confirmed
+// sequence has not yet reached their bound, in lexical order.
+func (a *Archive) sealShortfall(revision assemble.Revision, requirements SealRequirements) ([]MissingSealWatermark, error) {
+	if len(requirements) == 0 {
+		return nil, fmt.Errorf("%w: no source requirements", ErrInvalidSeal)
+	}
+	participating := make(map[string]struct{}, len(revision.Members))
+	for _, span := range revision.Members {
+		participating[span.Source] = struct{}{}
+	}
+	for source := range requirements {
+		if _, ok := participating[source]; !ok {
+			return nil, fmt.Errorf("%w: %s is not a participating source", ErrInvalidSeal, source)
+		}
+	}
+	missing := make([]MissingSealWatermark, 0, len(participating))
+	for source := range participating {
+		required, ok := requirements[source]
+		if !ok {
+			return nil, fmt.Errorf("%w: missing requirement for %s", ErrInvalidSeal, source)
+		}
+		if required == 0 {
+			return nil, fmt.Errorf("%w: %s requires a positive sequence", ErrInvalidSeal, source)
+		}
+		confirmed := a.index.sources[source].Highest
+		if confirmed < required {
+			missing = append(missing, MissingSealWatermark{
+				Source: source, Required: required, Confirmed: confirmed,
+			})
+		}
+	}
+	slices.SortFunc(missing, func(x, y MissingSealWatermark) int {
+		return cmp.Compare(x.Source, y.Source)
+	})
+	return missing, nil
+}
+
+// sealWatermarks records the confirmed sequence of every participating
+// source at the instant the seal commits.
+func (a *Archive) sealWatermarks(revision assemble.Revision) []SealWatermark {
+	seen := make(map[string]struct{}, len(revision.Members))
+	for _, span := range revision.Members {
+		seen[span.Source] = struct{}{}
+	}
+	watermarks := make([]SealWatermark, 0, len(seen))
+	for source := range seen {
+		watermarks = append(watermarks, SealWatermark{Source: source, Sequence: a.index.sources[source].Highest})
+	}
+	slices.SortFunc(watermarks, func(x, y SealWatermark) int {
+		return cmp.Compare(x.Source, y.Source)
+	})
+	return watermarks
+}
+
+func (a *Archive) sealedOutcome(id string, stored StoredTrace) SealOutcome {
+	seal, ok := a.index.seals[id]
+	if !ok {
+		return SealOutcome{
+			TraceID: id, Generation: a.index.generation, State: stored.Revision.State,
+			Revision: stored.Revision.Generation, Sealed: true,
+		}
+	}
+	return SealOutcome{
+		TraceID: id, Generation: a.index.generation, State: stored.Revision.State,
+		Revision: stored.Revision.Generation, Sealed: true, Watermarks: seal.Sources,
+	}
 }
 
 func (a *Archive) Confirm(page Delivery) (uint64, error) {

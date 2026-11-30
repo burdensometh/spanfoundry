@@ -78,7 +78,8 @@ func (a *API) fail(w http.ResponseWriter, r *http.Request, err error) {
 
 func classify(err error) (int, string, string) {
 	switch {
-	case errors.Is(err, query.ErrInvalid), errors.Is(err, exporter.ErrInvalid):
+	case errors.Is(err, query.ErrInvalid), errors.Is(err, exporter.ErrInvalid),
+		errors.Is(err, store.ErrInvalidSeal):
 		return http.StatusBadRequest, "invalid_request", err.Error()
 	case errors.Is(err, store.ErrNotFound), errors.Is(err, exporter.ErrTarget):
 		return http.StatusNotFound, "not_found", err.Error()

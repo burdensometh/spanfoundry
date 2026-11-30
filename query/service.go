@@ -29,6 +29,7 @@ type TraceView struct {
 	Summary    assemble.Summary `json:"summary"`
 	Projection Projection       `json:"graph"`
 	Path       Path             `json:"criticalPath"`
+	Seal       *store.SealStamp `json:"seal,omitempty"`
 	Ancestry   *Chain           `json:"ancestry,omitempty"`
 }
 
@@ -61,6 +62,7 @@ func (s *Service) Trace(request TraceRequest) (TraceView, error) {
 		TraceID: request.ID, Revision: trace.Revision.Generation, Generation: snapshot.Generation,
 		State: trace.Revision.State, Decision: trace.Decision, Summary: graph.Summary(),
 		Projection: Project(trace.Revision, graph, request.Service), Path: Critical(graph),
+		Seal: trace.Seal,
 	}
 	if request.AncestrySpan != "" {
 		ancestors, err := Ancestors(graph, request.AncestrySpan)

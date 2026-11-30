@@ -34,6 +34,7 @@ type Audit struct {
 type auditState struct {
 	sources   map[string]intake.SourceProgress
 	decisions map[string]bool
+	seals     map[string]SealStamp
 	ledger    deliveryAudit
 }
 
@@ -57,6 +58,7 @@ func (a *Archive) Verify(through uint64) (Audit, error) {
 	verify := auditState{
 		sources:   make(map[string]intake.SourceProgress),
 		decisions: make(map[string]bool),
+		seals:     make(map[string]SealStamp),
 		ledger:    newDeliveryAudit(),
 	}
 	for generation := uint64(1); generation <= through; generation++ {
@@ -99,6 +101,9 @@ func (a *Archive) Verify(through uint64) (Audit, error) {
 	if err := verify.ledger.check(a.index, through == a.index.generation); err != nil {
 		return Audit{}, err
 	}
+	if err := verify.sealsMatch(a.index, through == a.index.generation); err != nil {
+		return Audit{}, err
+	}
 	for target := range verify.ledger.watermarks {
 		report.CheckpointTargets = append(report.CheckpointTargets, target)
 	}
@@ -132,8 +137,38 @@ func (a *auditState) observe(r Record) error {
 			return err
 		}
 	}
+	if r.Kind == SealRecord {
+		// The stamped watermarks must equal the confirmed progress at the
+		// moment of the seal, and no earlier seal may have committed.
+		id := r.Traces[0].Revision.TraceID
+		if _, exists := a.seals[id]; exists {
+			return errors.New("duplicate seal in audit")
+		}
+		for _, watermark := range r.Seal.Sources {
+			if a.sources[watermark.Source].Highest != watermark.Sequence {
+				return fmt.Errorf("seal watermark for %s differs from confirmed progress", watermark.Source)
+			}
+		}
+		a.seals[id] = r.Seal.Clone()
+	}
 	for _, trace := range r.Traces {
 		a.decisions[trace.Revision.TraceID] = trace.Keep
+	}
+	return nil
+}
+
+func (a *auditState) sealsMatch(archive state, latest bool) error {
+	if !latest {
+		return nil
+	}
+	if len(a.seals) != len(archive.seals) {
+		return errors.New("seal index counts differ from archive")
+	}
+	for id, stamp := range a.seals {
+		stored, ok := archive.seals[id]
+		if !ok || !slices.Equal(stored.Sources, stamp.Sources) {
+			return fmt.Errorf("seal index differs for trace %s", id)
+		}
 	}
 	return nil
 }
