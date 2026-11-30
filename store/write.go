@@ -20,8 +20,9 @@ func (a *Archive) Accept(batch intake.Batch) (intake.Receipt, error) {
 	if err := a.writable(); err != nil {
 		return intake.Receipt{}, err
 	}
-	if err := a.checkBatchKey(batch); err != nil {
-		return intake.Receipt{}, err
+	receipt, duplicate, err := a.checkBatchKey(batch)
+	if err != nil || duplicate {
+		return receipt, err
 	}
 	record := a.newRecord(BatchRecord)
 	record.Batch = &batch
@@ -36,20 +37,23 @@ func (a *Archive) Accept(batch intake.Batch) (intake.Receipt, error) {
 	return receipt, err
 }
 
-func (a *Archive) checkBatchKey(batch intake.Batch) error {
+// checkBatchKey resolves a resubmitted batch against the first commit of its
+// source and sequence. An identical payload returns the first receipt without
+// committing again; a different payload conflicts.
+func (a *Archive) checkBatchKey(batch intake.Batch) (intake.Receipt, bool, error) {
 	key := sourceKey{source: batch.Source, sequence: batch.Sequence}
 	old, exists := a.index.sourceHashes[key]
 	if !exists {
-		return nil
+		return intake.Receipt{}, false, nil
 	}
 	hash, err := batch.Fingerprint()
 	if err != nil {
-		return err
+		return intake.Receipt{}, false, err
 	}
 	if old != hash {
-		return ErrSourceConflict
+		return intake.Receipt{}, false, ErrSourceConflict
 	}
-	return nil
+	return a.index.sourceReceipts[key], true, nil
 }
 
 func (a *Archive) mergeBatch(r *Record) (intake.Receipt, map[string]sampleDecision, error) {
