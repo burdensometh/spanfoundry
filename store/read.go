@@ -20,6 +20,50 @@ type Snapshot struct {
 type ReadStats struct {
 	Frames int   `json:"frames"`
 	Bytes  int64 `json:"bytes"`
+	// Skipped counts visible traces whose indexed metadata excluded them from
+	// the scan. Their frames were not opened.
+	Skipped int `json:"skipped"`
+}
+
+// ObservedReads reports the number of frame bodies and total bytes decoded by
+// any archive read in this process since the last reset, including reopen-time
+// verification. Tests use it to confirm ReadStats against real decodes; it is
+// a process-wide counter, not per-archive.
+type ObservedReads struct {
+	Frames int
+	Bytes  int64
+}
+
+func ObserveReads() ObservedReads {
+	return ObservedReads{Frames: int(observedFrames.Load()), Bytes: observedBytes.Load()}
+}
+
+func ResetObservedReads() {
+	observedFrames.Store(0)
+	observedBytes.Store(0)
+}
+
+// TraceFilter narrows a scan using metadata captured with each committed
+// revision, so excluded frames need not be read. A zero filter matches every
+// visible trace. From and Until form the same half-open window over the
+// earliest member start that query.Window applies.
+type TraceFilter struct {
+	From     *int64
+	Until    *int64
+	KeepOnly bool
+}
+
+func (f TraceFilter) match(ref traceRef) bool {
+	if f.KeepOnly && !ref.decision.Keep {
+		return false
+	}
+	if f.From != nil && ref.start < *f.From {
+		return false
+	}
+	if f.Until != nil && ref.start >= *f.Until {
+		return false
+	}
+	return true
 }
 
 type RecordLocation struct {
@@ -115,7 +159,7 @@ func (s Snapshot) IDs(after string) ([]string, error) {
 
 // Scan returns revisions in lexical trace order to the visitor. The budget
 // belongs to frame reads. A visitor can end the scan without accessing later
-// records. Frames with several traces can be read more than once.
+// records. A frame shared by several traces can be read more than once.
 func (s Snapshot) Scan(after string, visit func(Trace) bool) (ReadStats, error) {
 	return s.ScanContext(context.Background(), after, visit)
 }
@@ -123,6 +167,15 @@ func (s Snapshot) Scan(after string, visit func(Trace) bool) (ReadStats, error) 
 // ScanContext checks cancellation before opening a frame and between reads.
 // A visitor receives complete records only, even on interrupted scans.
 func (s Snapshot) ScanContext(ctx context.Context, after string, visit func(Trace) bool) (ReadStats, error) {
+	return s.ScanFilter(ctx, after, TraceFilter{}, visit)
+}
+
+// ScanFilter is ScanContext with an indexed prefilter. It consults metadata
+// captured when each revision committed and opens a frame only when the
+// visible revision can match, so the frame counter and byte total reflect
+// frames actually decoded. Excluded traces are counted in Skipped. Ordering,
+// cursor behaviour, and the visible cut are identical to ScanContext.
+func (s Snapshot) ScanFilter(ctx context.Context, after string, filter TraceFilter, visit func(Trace) bool) (ReadStats, error) {
 	if err := ctx.Err(); err != nil {
 		return ReadStats{}, err
 	}
@@ -138,12 +191,23 @@ func (s Snapshot) ScanContext(ctx context.Context, after string, visit func(Trac
 		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
-		trace, size, err := s.readForScan(id)
+		ref, ok, err := s.lookupRef(id)
+		if err != nil {
+			return stats, err
+		}
+		if !ok {
+			return stats, ErrNotFound
+		}
+		if !filter.match(ref) {
+			stats.Skipped++
+			continue
+		}
+		trace, err := s.readRef(ref)
 		if err != nil {
 			return stats, err
 		}
 		stats.Frames++
-		stats.Bytes += size
+		stats.Bytes += ref.pos.Size
 		if !visit(trace) {
 			break
 		}
@@ -151,19 +215,28 @@ func (s Snapshot) ScanContext(ctx context.Context, after string, visit func(Trac
 	return stats, nil
 }
 
-func (s Snapshot) readForScan(id string) (Trace, int64, error) {
+// lookupRef resolves the visible revision's position and metadata without
+// opening the frame. readRef then decodes that same revision.
+func (s Snapshot) lookupRef(id string) (traceRef, bool, error) {
 	a := s.archive
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	if a.closed {
-		return Trace{}, 0, ErrClosed
+		return traceRef{}, false, ErrClosed
 	}
 	ref, ok := at(a.index.traces[id], s.Generation)
-	if !ok {
-		return Trace{}, 0, ErrNotFound
+	return ref, ok, nil
+}
+
+func (s Snapshot) readRef(ref traceRef) (Trace, error) {
+	a := s.archive
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.closed {
+		return Trace{}, ErrClosed
 	}
 	trace, err := a.readTrace(ref)
-	return Trace{StoredTrace: trace, Decision: ref.decision}, ref.pos.Size, err
+	return Trace{StoredTrace: trace, Decision: ref.decision}, err
 }
 
 func (a *Archive) Record(generation uint64) (Record, RecordLocation, error) {

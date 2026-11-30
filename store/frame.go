@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"io"
 	"os"
+	"sync/atomic"
 )
 
 const (
@@ -21,6 +22,10 @@ var (
 	archiveMagic = []byte("SPNFV1\r\n")
 	crcTable     = crc32.MakeTable(crc32.Castagnoli)
 	errTornFrame = errors.New("incomplete frame")
+	// Process-wide counters of frames actually decoded, used by tests to
+	// confirm the reported ReadStats reflect real I/O.
+	observedFrames atomic.Int64
+	observedBytes  atomic.Int64
 )
 
 type position struct {
@@ -86,6 +91,8 @@ func readFrame(reader io.ReaderAt, offset, fileSize int64) (Record, int64, error
 	if err := json.Unmarshal(data, &record); err != nil {
 		return Record{}, 0, fmt.Errorf("decode v1 record: %w", err)
 	}
+	observedFrames.Add(1)
+	observedBytes.Add(size)
 	return record, size, nil
 }
 

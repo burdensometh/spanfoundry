@@ -27,6 +27,9 @@ type traceRef struct {
 	pos        position
 	ordinal    int
 	decision   sample.Decision
+	// start is the earliest member start of this revision. It is captured
+	// per revision so a late-arriving earlier span changes only later cuts.
+	start int64
 }
 
 type policyRef struct {
@@ -121,8 +124,20 @@ func (s *state) apply(r Record, pos position, decisions map[string]sampleDecisio
 		if !ok {
 			decision = sample.LegacyDecision(stored.Keep)
 		}
+		var start int64
+		if len(stored.Revision.Members) > 0 {
+			// The window filter is defined over the earliest member start.
+			// Merge and Seal store members in (start, span ID) order, but the
+			// minimum keeps the index correct for any accepted revision and
+			// is captured per revision so a late earlier span affects only
+			// cuts that see the new revision.
+			start = stored.Revision.Members[0].Start
+			for _, span := range stored.Revision.Members[1:] {
+				start = min(start, span.Start)
+			}
+		}
 		s.traces[id] = append(s.traces[id], traceRef{
-			generation: r.Generation, pos: pos, ordinal: ordinal, decision: decision,
+			generation: r.Generation, pos: pos, ordinal: ordinal, decision: decision, start: start,
 		})
 	}
 	switch r.Kind {

@@ -87,7 +87,9 @@ func (w Window) Validate() error {
 	return nil
 }
 
-// Contains applies to the earliest member start of a trace.
+// Contains applies to the earliest member start of a trace. List and the
+// exporter apply the same bounds through store.TraceFilter, which prefilters
+// on the earliest-start index before a frame is read.
 func (w Window) Contains(start int64) bool {
 	return (w.From == nil || start >= *w.From) && (w.Until == nil || start < *w.Until)
 }
@@ -116,6 +118,13 @@ type ListView struct {
 	Read       store.ReadStats `json:"read"`
 }
 
+// Scanned reports how many visible traces the cursor visited after the
+// window, keep, and service prefilters. It is informational; Items and Next
+// come from the same half-open window as an unfiltered scan.
+func (v ListView) Scanned() int {
+	return v.Read.Frames + v.Read.Skipped
+}
+
 func (s *Service) List(request ListRequest) (ListView, error) {
 	return s.ListContext(context.Background(), request)
 }
@@ -135,10 +144,8 @@ func (s *Service) ListContext(ctx context.Context, request ListRequest) (ListVie
 	}
 	result := ListView{Generation: snapshot.Generation, Items: make([]TraceSummary, 0, request.Limit)}
 	var invalid error
-	stats, err := snapshot.ScanContext(ctx, request.After, func(trace store.Trace) bool {
-		if (request.KeptOnly && !trace.Keep) || !request.Window.Contains(trace.Revision.Members[0].Start) {
-			return true
-		}
+	filter := store.TraceFilter{From: request.Window.From, Until: request.Window.Until, KeepOnly: request.KeptOnly}
+	stats, err := snapshot.ScanFilter(ctx, request.After, filter, func(trace store.Trace) bool {
 		graph, err := assemble.Build(trace.Revision)
 		if err != nil {
 			invalid = err

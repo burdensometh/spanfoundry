@@ -46,6 +46,8 @@ The receiver implements `POST /v1/pages`, `GET /v1/pages`, and `GET /v1/pages/{i
 
 A span carries a lower-case nonzero 16-byte trace ID, nonzero 8-byte span ID, optional parent ID, service, operation, source, clock, interval and status. The OTLP subset supports resource `service.name`, optional `spanfoundry.clock`, scope envelopes, completed spans and scalar attributes. Time fields in OTLP are decimal strings. Native spans use `startUnixNano`, `endUnixNano`, `traceId`, `spanId`, `parentSpanId`, `name`, `service`, `source`, `clock`, `status` and optional string `attributes`. Queries use half-open windows over the earliest member start. Clocks within a domain can be compared for local interval overlap. Cross-domain path edges carry an uncertainty marker. Exported path IDs are computed on the shipped projection using inclusive durations.
 
+`GET /v1/traces` and `POST /v1/export` keep an earliest-start and keep decision with every committed revision, rebuilt when the archive reopens. A `from`/`until` window and `kept` therefore skip frames whose indexed revision cannot match before it is read. Ordering, the `after` cursor, and `service` filtering are unchanged: a filtered list returns the same pages as an unfiltered scan of the fixed generation. Because the index is per revision, a late span with an earlier start changes only generations at or after that revision; older cuts still query their own revision. The response's `read` object reports `frames` and `bytes` actually decoded plus `skipped` candidates that were excluded without opening their frame.
+
 The default policy keeps all traces. An activated policy selects the first matching rule, followed by the default deterministic rate. A rule accepts `name`, optional `service`, `requireError`, `onlyComplete`, `minDurationNanos`, and `keep`. A published v1 decision reopens with its original keep bit and unknown rationale.
 
 ## Archive and checks
@@ -60,6 +62,8 @@ bin/spanfoundry archive trace -data var/archive -trace TRACE_ID
 go test ./...
 go test ./query -run '^$' -bench 'Benchmark(HighFanoutPath|LateParentMerge|LongHistoryWindow)$' -benchtime=3x -benchmem
 ```
+
+`BenchmarkLongHistoryWindow` keeps 512 single-trace generations in 16 KiB segments and lists the seven adjacent hits in a 700 ns window. Before indexing, each request decoded all 512 frames (14.2 ms/op, 512 frames/op). With the earliest-start index it decodes 7 frames and about 4.5 KB per request (~0.31 ms/op), well under the one-eighth budget the benchmark asserts. `query/window_test.go` checks the reported `frames`/`bytes` against a process-wide decode counter, compares paged, service-filtered, keep-only, and fixed-generation reads against a full scan, and verifies that a late earlier span enters only the newer generation after a reopen.
 
 Each segment starts with `SPNFV1\r\n`. Each frame has a big-endian body length and CRC32C, followed by the original JSON transaction. One batch frame includes the original per-source batch and all revisions published by that batch. Other frames record policy changes, seals, and confirmed deliveries. A writable reopen truncates an incomplete final frame and a read-only verify reports it. Complete bad-checksum records fail reopen. The local collector assumes a trusted network or a separately configured authenticating proxy.
 

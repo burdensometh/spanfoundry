@@ -67,10 +67,8 @@ func buildPage(ctx context.Context, snapshot store.Snapshot, request Request) (P
 		Traces: make([]ExportTrace, 0, request.Limit),
 	}
 	var conversion error
-	_, err := snapshot.ScanContext(ctx, request.After, func(trace store.Trace) bool {
-		if !trace.Keep || !request.Window.Contains(trace.Revision.Members[0].Start) {
-			return true
-		}
+	filter := store.TraceFilter{From: request.Window.From, Until: request.Window.Until, KeepOnly: true}
+	_, err := snapshot.ScanFilter(ctx, request.After, filter, func(trace store.Trace) bool {
 		graph, err := assemble.Build(trace.Revision)
 		if err != nil {
 			conversion = err

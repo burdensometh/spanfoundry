@@ -80,13 +80,22 @@ func BenchmarkLongHistoryWindow(b *testing.B) {
 	request := ListRequest{Window: Window{From: &from, Until: &until}, Limit: 16}
 	b.ReportAllocs()
 	b.ResetTimer()
-	read := 0
+	frames, bytes := 0, 0
+	mismatches := 0
 	for i := 0; i < b.N; i++ {
 		got, err := service.List(request)
 		if err != nil || len(got.Items) != 7 {
 			b.Fatalf("items: %d, err: %v", len(got.Items), err)
 		}
-		read += got.Read.Frames
+		frames += got.Read.Frames
+		bytes += int(got.Read.Bytes)
+		if got.Read.Frames > 512/8 {
+			mismatches++
+		}
 	}
-	b.ReportMetric(float64(read)/float64(b.N), "frames/op")
+	b.ReportMetric(float64(frames)/float64(b.N), "frames/op")
+	b.ReportMetric(float64(bytes)/float64(b.N), "bytes/op")
+	if mismatches != 0 {
+		b.Fatalf("%d iterations exceeded the one-eighth frame budget", mismatches)
+	}
 }
